@@ -77,8 +77,8 @@ jobs:
                   applicationId = "com.example.parentalcontrol"
                   minSdk = 23
                   targetSdk = 35
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 6
+                  versionName = "6.0"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -109,19 +109,27 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">Family Control</string>
-              <string name="accessibility_service_desc">Family Control App Blocker: अभिभावक द्वारा तय समय-सीमा और ब्लॉक किए गए ऐप्स को 24x7 लागू करने के लिए।</string>
+              <string name="accessibility_service_desc">Family Control Auto App Lock: अभिभावक द्वारा लॉक किए गए ऐप्स, फ्लोटिंग विंडो और Settings को 24x7 सुरक्षित रखने के लिए।</string>
+              <string name="device_admin_desc">Family Control अनइंस्टॉल सुरक्षा: ताकि बच्चा बिना अभिभावक के PIN के इस ऐप को डिलीट न कर सके।</string>
           </resources>
           EOF
 
           cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagDefault"
-              android:canRetrieveWindowContent="false"
+              android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
               android:description="@string/accessibility_service_desc"
-              android:notificationTimeout="150" />
+              android:notificationTimeout="80" />
+          EOF
+
+          cat << 'EOF' > app/src/main/res/xml/device_admin_policies.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies />
+          </device-admin>
           EOF
 
           cat << 'EOF' > app/src/main/AndroidManifest.xml
@@ -130,14 +138,13 @@ jobs:
               xmlns:tools="http://schemas.android.com/tools">
 
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-              <uses-permission
-                  android:name="android.permission.PACKAGE_USAGE_STATS"
-                  tools:ignore="ProtectedPermissions" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission
                   android:name="android.permission.QUERY_ALL_PACKAGES"
                   tools:ignore="QueryAllPackagesPermission" />
@@ -149,12 +156,20 @@ jobs:
 
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:launchMode="singleTop">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+
+                  <activity
+                      android:name=".LockActivity"
+                      android:excludeFromRecents="true"
+                      android:exported="false"
+                      android:launchMode="singleTask"
+                      android:resizeableActivity="false" />
 
                   <service
                       android:name=".AppLockService"
@@ -172,7 +187,25 @@ jobs:
                       android:name=".MonitorForegroundService"
                       android:enabled="true"
                       android:exported="false"
-                      android:foregroundServiceType="dataSync" />
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Parental control real-time app lock and rule synchronization" />
+                  </service>
+
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:description="@string/device_admin_desc"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data
+                          android:name="android.app.device_admin"
+                          android:resource="@xml/device_admin_policies" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
 
                   <receiver
                       android:name=".BootReceiver"
@@ -183,53 +216,146 @@ jobs:
                           <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                           <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                           <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                          <action android:name="android.intent.action.USER_PRESENT" />
+                          <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+                          <action android:name="android.net.conn.CONNECTIVITY_CHANGE" />
+                          <action android:name="com.example.parentalcontrol.RESTART_MONITOR" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver
+                      android:name=".PackageChangeReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.PACKAGE_ADDED" />
+                          <action android:name="android.intent.action.PACKAGE_REMOVED" />
+                          <data android:scheme="package" />
                       </intent-filter>
                   </receiver>
               </application>
           </manifest>
           EOF
 
+          cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/AdminReceiver.kt
+          package com.example.parentalcontrol
+
+          import android.app.admin.DeviceAdminReceiver
+          import android.content.Context
+          import android.content.Intent
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.FirebaseFirestore
+
+          class AdminReceiver : DeviceAdminReceiver() {
+              override fun onEnabled(context: Context, intent: Intent) {
+                  super.onEnabled(context, intent)
+                  syncAdminStatus(context, true)
+              }
+
+              override fun onDisabled(context: Context, intent: Intent) {
+                  super.onDisabled(context, intent)
+                  syncAdminStatus(context, false)
+              }
+
+              override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+                  val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  val isPaired = prefs.getBoolean("is_child_paired", false)
+                  val tempUnlockUntil = prefs.getLong("temp_unlock_until", 0L)
+                  if (isPaired && System.currentTimeMillis() >= tempUnlockUntil) {
+                      try {
+                          val lockIntent = Intent(context, LockActivity::class.java).apply {
+                              putExtra("lock_reason", "अभिभावक PIN के बिना अनइंस्टॉल सुरक्षा बंद नहीं की जा सकती।")
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                          }
+                          context.startActivity(lockIntent)
+                      } catch (_: Exception) {
+                      }
+                  }
+                  return "चेतावनी: Family Control सुरक्षा बंद करने के लिए पहले अभिभावक का 4-अंकीय PIN डालें।"
+              }
+
+              private fun syncAdminStatus(context: Context, active: Boolean) {
+                  try {
+                      FirebaseApp.initializeApp(context)
+                      val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+                      FirebaseFirestore.getInstance().collection("devices").document(uid)
+                          .update("permAdmin", active)
+                  } catch (_: Exception) {
+                  }
+                  UsageHelper.startMonitorServiceSafely(context)
+              }
+          }
+          EOF
+
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/UsageHelper.kt
           package com.example.parentalcontrol
 
-          import android.app.AppOpsManager
-          import android.app.usage.UsageStatsManager
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.app.admin.DevicePolicyManager
           import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
           import android.net.Uri
-          import android.os.Build
+          import android.os.BatteryManager
           import android.os.PowerManager
-          import android.os.Process
+          import android.os.SystemClock
           import android.provider.Settings
           import android.text.TextUtils
-          import java.util.Calendar
+          import androidx.core.content.ContextCompat
 
           object UsageHelper {
-              fun hasUsageStatsPermission(context: Context): Boolean {
-                  val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-                  val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      appOps.unsafeCheckOpNoThrow(
-                          AppOpsManager.OPSTR_GET_USAGE_STATS,
-                          Process.myUid(),
-                          context.packageName
-                      )
-                  } else {
-                      @Suppress("DEPRECATION")
-                      appOps.checkOpNoThrow(
-                          AppOpsManager.OPSTR_GET_USAGE_STATS,
-                          Process.myUid(),
-                          context.packageName
-                      )
-                  }
-                  return mode == AppOpsManager.MODE_ALLOWED
+              fun isSystemOrLauncherPkg(context: Context, pkg: String): Boolean {
+                  if (pkg == context.packageName) return true
+                  if (pkg == "com.android.systemui") return true
+                  if (pkg == "com.miui.home" || pkg == "com.mi.android.globallauncher") return true
+                  if (pkg.contains("launcher", ignoreCase = true)) return true
+                  return false
               }
 
-              fun openUsageAccessSettings(context: Context) {
-                  val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+              fun getBatteryStatus(context: Context): Pair<Int, Boolean> {
+                  return try {
+                      val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                      val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                      val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                      val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+                      val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                              status == BatteryManager.BATTERY_STATUS_FULL
+                      Pair(pct, charging)
+                  } catch (_: Exception) {
+                      Pair(-1, false)
                   }
-                  context.startActivity(intent)
+              }
+
+              fun startMonitorServiceSafely(context: Context) {
+                  try {
+                      val intent = Intent(context, MonitorForegroundService::class.java)
+                      ContextCompat.startForegroundService(context, intent)
+                  } catch (_: Exception) {
+                  }
+                  scheduleWatchdogAlarm(context)
+              }
+
+              fun scheduleWatchdogAlarm(context: Context) {
+                  try {
+                      val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      val intent = Intent(context, BootReceiver::class.java).apply {
+                          action = "com.example.parentalcontrol.RESTART_MONITOR"
+                      }
+                      val pi = PendingIntent.getBroadcast(
+                          context,
+                          2002,
+                          intent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      val triggerAt = SystemClock.elapsedRealtime() + 45_000L
+                      am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+                  } catch (_: Exception) {
+                  }
               }
 
               fun isAccessibilityEnabled(context: Context): Boolean {
@@ -249,10 +375,37 @@ jobs:
               }
 
               fun openAccessibilitySettings(context: Context) {
-                  val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  try {
+                      val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      context.startActivity(intent)
+                  } catch (_: Exception) {
                   }
-                  context.startActivity(intent)
+              }
+
+              fun hasOverlayPermission(context: Context): Boolean {
+                  return Settings.canDrawOverlays(context)
+              }
+
+              fun openOverlaySettings(context: Context) {
+                  try {
+                      val intent = Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:${context.packageName}")
+                      ).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      context.startActivity(intent)
+                  } catch (_: Exception) {
+                      try {
+                          val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          context.startActivity(fallback)
+                      } catch (_: Exception) {
+                      }
+                  }
               }
 
               fun isBatteryOptimizationIgnored(context: Context): Boolean {
@@ -268,10 +421,35 @@ jobs:
                       }
                       context.startActivity(intent)
                   } catch (_: Exception) {
-                      val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                      try {
+                          val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          context.startActivity(intent)
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              fun isDeviceAdminActive(context: Context): Boolean {
+                  val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  val comp = ComponentName(context, AdminReceiver::class.java)
+                  return dpm.isAdminActive(comp)
+              }
+
+              fun openDeviceAdminSettings(context: Context) {
+                  try {
+                      val comp = ComponentName(context, AdminReceiver::class.java)
+                      val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                          putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, comp)
+                          putExtra(
+                              DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                              "इसे चालू करने से बच्चा बिना अभिभावक के PIN के Family Control ऐप को डिलीट नहीं कर पाएगा।"
+                          )
                           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                       }
                       context.startActivity(intent)
+                  } catch (_: Exception) {
                   }
               }
 
@@ -293,33 +471,62 @@ jobs:
                       } catch (_: Exception) {
                       }
                   }
-                  val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                      data = Uri.parse("package:${context.packageName}")
-                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  openAppDetails(context)
+              }
+
+              fun openMiuiOtherPermissions(context: Context) {
+                  val intents = listOf(
+                      Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                          setClassName(
+                              "com.miui.securitycenter",
+                              "com.miui.permcenter.permissions.PermissionsEditorActivity"
+                          )
+                          putExtra("extra_pkgname", context.packageName)
+                      },
+                      Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                          putExtra("extra_pkgname", context.packageName)
+                      }
+                  )
+                  for (intent in intents) {
+                      try {
+                          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          context.startActivity(intent)
+                          return
+                      } catch (_: Exception) {
+                      }
                   }
-                  context.startActivity(fallback)
+                  openAppDetails(context)
+              }
+
+              private fun openAppDetails(context: Context) {
+                  try {
+                      val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                          data = Uri.parse("package:${context.packageName}")
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      context.startActivity(fallback)
+                  } catch (_: Exception) {
+                  }
               }
 
               fun getInstalledUserApps(context: Context): List> {
                   val pm = context.packageManager
-                  val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-                      addCategory(Intent.CATEGORY_LAUNCHER)
-                  }
-                  val resolveInfos = pm.queryIntentActivities(mainIntent, 0)
                   val seen = mutableSetOf<String>()
                   val result = mutableListOf>()
 
-                  for (ri in resolveInfos) {
-                      val pkg = ri.activityInfo?.packageName ?: continue
-                      if (pkg == context.packageName ||
+                  val allApps = pm.getInstalledApplications(PackageManager.MATCH_ALL)
+                  for (appInfo in allApps) {
+                      val pkg = appInfo.packageName ?: continue
+                      if (isSystemOrLauncherPkg(context, pkg) ||
                           pkg == "com.android.settings" ||
                           pkg == "com.miui.securitycenter" ||
-                          pkg.contains("launcher") ||
                           !seen.add(pkg)
                       ) continue
 
+                      if (pm.getLaunchIntentForPackage(pkg) == null) continue
+
                       val label = try {
-                          ri.loadLabel(pm).toString().ifBlank { pkg.substringAfterLast('.') }
+                          pm.getApplicationLabel(appInfo).toString().ifBlank { pkg.substringAfterLast('.') }
                       } catch (_: Exception) {
                           pkg.substringAfterLast('.')
                       }
@@ -327,50 +534,158 @@ jobs:
                   }
                   return result.sortedBy { it["name"]?.lowercase() ?: "" }
               }
+          }
+          EOF
 
-              fun getTodayScreenTime(context: Context): Pair<Long, String> {
-                  if (!hasUsageStatsPermission(context)) {
-                      return Pair(0L, "परमिशन नहीं दी गई")
-                  }
-                  val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-                  val cal = Calendar.getInstance().apply {
-                      set(Calendar.HOUR_OF_DAY, 0)
-                      set(Calendar.MINUTE, 0)
-                      set(Calendar.SECOND, 0)
-                      set(Calendar.MILLISECOND, 0)
-                  }
-                  val now = System.currentTimeMillis()
-                  val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, now)
-                      ?: return Pair(0L, "डेटा उपलब्ध नहीं")
+          cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/LockActivity.kt
+          package com.example.parentalcontrol
 
-                  val pm = context.packageManager
-                  val appMinutesMap = mutableMapOf<String, Long>()
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.dp
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import kotlinx.coroutines.delay
 
-                  for (stat in stats) {
-                      val pkg = stat.packageName ?: continue
-                      if (pkg == context.packageName || pkg == "com.android.systemui" || pkg.contains("launcher")) continue
-                      val mins = stat.totalTimeInForeground / 60000L
-                      if (mins > 0) {
-                          appMinutesMap[pkg] = (appMinutesMap[pkg] ?: 0L) + mins
-                      }
-                  }
+          class LockActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
+                  val controller = WindowInsetsControllerCompat(window, window.decorView)
+                  controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  controller.hide(WindowInsetsCompat.Type.systemBars())
 
-                  val totalMins = appMinutesMap.values.sum()
-                  val topList = appMinutesMap.entries
-                      .sortedByDescending { it.value }
-                      .take(4)
-                      .map { entry ->
-                          val label = try {
-                              val info = pm.getApplicationInfo(entry.key, 0)
-                              pm.getApplicationLabel(info).toString()
-                          } catch (_: Exception) {
-                              entry.key.substringAfterLast('.')
+                  val reason = intent.getStringExtra("lock_reason")
+                      ?: "अभिभावक द्वारा यह ऐप लॉक किया गया है।"
+
+                  setContent {
+                      MaterialTheme {
+                          BackHandler(enabled = true) {
+                              goHome()
                           }
-                          "$label: ${entry.value}m"
-                      }
+                          Surface(modifier = Modifier.fillMaxSize()) {
+                              val prefs = remember { getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE) }
+                              var showPinBox by remember { mutableStateOf(false) }
+                              var pinInput by remember { mutableStateOf("") }
+                              var errorText by remember { mutableStateOf("") }
+                              var lockoutUntil by remember { mutableStateOf(prefs.getLong("pin_lockout_until", 0L)) }
+                              var remainingSecs by remember { mutableStateOf(0L) }
 
-                  val summary = if (topList.isEmpty()) "आज कोई बड़ा उपयोग नहीं" else topList.joinToString(", ")
-                  return Pair(totalMins, summary)
+                              LaunchedEffect(lockoutUntil) {
+                                  while (System.currentTimeMillis() < lockoutUntil) {
+                                      remainingSecs = ((lockoutUntil - System.currentTimeMillis()) / 1000L) + 1L
+                                      delay(500L)
+                                  }
+                                  remainingSecs = 0L
+                              }
+
+                              Column(
+                                  modifier = Modifier
+                                      .fillMaxSize()
+                                      .statusBarsPadding()
+                                      .padding(24.dp),
+                                  verticalArrangement = Arrangement.Center,
+                                  horizontalAlignment = Alignment.CenterHorizontally
+                              ) {
+                                  Text("🔒 Family Control", style = MaterialTheme.typography.headlineMedium)
+                                  Spacer(modifier = Modifier.height(12.dp))
+                                  Text(
+                                      text = reason,
+                                      style = MaterialTheme.typography.bodyLarge,
+                                      textAlign = TextAlign.Center
+                                  )
+                                  Spacer(modifier = Modifier.height(24.dp))
+
+                                  Button(
+                                      onClick = { goHome() },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("होम स्क्रीन पर जाएं")
+                                  }
+
+                                  Spacer(modifier = Modifier.height(12.dp))
+
+                                  if (!showPinBox) {
+                                      TextButton(onClick = { showPinBox = true }) {
+                                          Text("अभिभावक PIN से 10 मिनट अनलॉक करें")
+                                      }
+                                  } else if (remainingSecs > 0L) {
+                                      Text(
+                                          text = "कई बार गलत PIN डाला गया। कृपया $remainingSecs सेकंड प्रतीक्षा करें।",
+                                          color = MaterialTheme.colorScheme.error,
+                                          textAlign = TextAlign.Center
+                                      )
+                                  } else {
+                                      OutlinedTextField(
+                                          value = pinInput,
+                                          onValueChange = { pinInput = it.filter(Char::isDigit).take(4) },
+                                          label = { Text("4-अंकीय Parent PIN") },
+                                          visualTransformation = PasswordVisualTransformation(),
+                                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                          modifier = Modifier.fillMaxWidth()
+                                      )
+                                      if (errorText.isNotEmpty()) {
+                                          Text(errorText, color = MaterialTheme.colorScheme.error)
+                                      }
+                                      Spacer(modifier = Modifier.height(8.dp))
+                                      Button(
+                                          onClick = {
+                                              val savedPin = prefs.getString("parent_pin", "1234") ?: "1234"
+                                              if (pinInput == savedPin) {
+                                                  prefs.edit()
+                                                      .putInt("wrong_pin_count", 0)
+                                                      .putLong("temp_unlock_until", System.currentTimeMillis() + 600_000L)
+                                                      .apply()
+                                                  finish()
+                                              } else {
+                                                  val wrongs = prefs.getInt("wrong_pin_count", 0) + 1
+                                                  if (wrongs >= 5) {
+                                                      val until = System.currentTimeMillis() + 30_000L
+                                                      prefs.edit()
+                                                          .putInt("wrong_pin_count", 0)
+                                                          .putLong("pin_lockout_until", until)
+                                                          .apply()
+                                                      lockoutUntil = until
+                                                      pinInput = ""
+                                                      errorText = ""
+                                                  } else {
+                                                      prefs.edit().putInt("wrong_pin_count", wrongs).apply()
+                                                      errorText = "गलत PIN! (${5 - wrongs} प्रयास शेष)"
+                                                  }
+                                              }
+                                          },
+                                          modifier = Modifier.fillMaxWidth()
+                                      ) {
+                                          Text("अनलॉक करें")
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private fun goHome() {
+                  val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                      addCategory(Intent.CATEGORY_HOME)
+                      flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                  }
+                  startActivity(homeIntent)
+                  finish()
               }
           }
           EOF
@@ -380,58 +695,197 @@ jobs:
 
           import android.accessibilityservice.AccessibilityService
           import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.Build
           import android.os.Handler
           import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
-          import android.widget.Toast
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.LinearLayout
+          import android.widget.TextView
 
           class AppLockService : AccessibilityService() {
-              private var lastToastTime = 0L
+              private var lastLockLaunchTime = 0L
               private var lastCheckTime = 0L
+              private var lastServicePingTime = 0L
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  if (prefs.getBoolean("is_child_paired", false)) {
+                      UsageHelper.startMonitorServiceSafely(this)
+                  }
+                  if (prefs.getBoolean("auto_wizard_pending", false)) {
+                      try {
+                          val intent = Intent(this, MainActivity::class.java).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                          }
+                          startActivity(intent)
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {
                   val type = event?.eventType ?: return
                   if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                      type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                      type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                      type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
                   ) return
 
                   val now = System.currentTimeMillis()
-                  if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastCheckTime < 450L) {
+                  if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastCheckTime < 350L) {
                       return
                   }
                   lastCheckTime = now
 
-                  val pkg = event.packageName?.toString() ?: return
-                  if (pkg == packageName || pkg == "com.android.systemui" || pkg.contains("launcher")) {
-                      return
+                  val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("is_child_paired", false)) return
+
+                  if (now - lastServicePingTime > 60_000L) {
+                      lastServicePingTime = now
+                      UsageHelper.startMonitorServiceSafely(this)
                   }
 
-                  val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
-                  val isChildPaired = prefs.getBoolean("is_child_paired", false)
-                  if (!isChildPaired) return
+                  val tempUnlockUntil = prefs.getLong("temp_unlock_until", 0L)
+                  if (now < tempUnlockUntil) return
 
                   val isSettingsLocked = prefs.getBoolean("is_settings_locked", false)
-                  if (isSettingsLocked && (pkg == "com.android.settings" || pkg == "com.miui.securitycenter")) {
-                      blockToHome(now, "Family Control: अभिभावक ने Settings लॉक की हुई है!")
-                      return
+                  val isAllAppsLocked = prefs.getBoolean("is_all_apps_locked", false)
+                  val blockedPackages = prefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+                  val wizardPending = prefs.getBoolean("auto_wizard_pending", false)
+
+                  val activePkg = event.packageName?.toString() ?: ""
+                  val cls = event.className?.toString() ?: ""
+
+                  val visiblePkgs = mutableSetOf<String>()
+                  if (activePkg.isNotEmpty()) visiblePkgs.add(activePkg)
+                  try {
+                      for (win in windows) {
+                          val root = win.root ?: continue
+                          val wPkg = root.packageName?.toString()
+                          if (!wPkg.isNullOrEmpty()) visiblePkgs.add(wPkg)
+                          @Suppress("DEPRECATION")
+                          try { root.recycle() } catch (_: Exception) {}
+                      }
+                  } catch (_: Exception) {
                   }
 
-                  if (pkg == "com.android.settings" || pkg == "com.miui.securitycenter") return
+                  for (pkg in visiblePkgs) {
+                      if (UsageHelper.isSystemOrLauncherPkg(this, pkg)) continue
 
-                  val isTimeExceeded = prefs.getBoolean("is_time_limit_exceeded", false)
-                  val blockedPackages = prefs.getStringSet("blocked_packages", emptySet()) ?: emptySet()
+                      if (pkg.contains("packageinstaller", ignoreCase = true)) {
+                          triggerLock(now, "अभिभावक PIN के बिना कोई ऐप अनइंस्टॉल नहीं किया जा सकता।")
+                          return
+                      }
 
-                  if (isTimeExceeded || blockedPackages.contains(pkg)) {
-                      blockToHome(now, "Family Control: यह ऐप लॉक है या आज की समय-सीमा पूरी हो गई है!")
+                      if (pkg == "com.android.settings" || pkg == "com.miui.securitycenter") {
+                          if (cls.contains("DeviceAdminAdd", ignoreCase = true)) {
+                              triggerLock(now, "अभिभावक PIN के बिना अनइंस्टॉल सुरक्षा नहीं हटाई जा सकती।")
+                              return
+                          }
+                          if (isSettingsLocked) {
+                              triggerLock(now, "अभिभावक ने Settings ऐप को लॉक किया हुआ है।")
+                              return
+                          }
+                          if (!wizardPending && containsSelfProtectionKeyword(rootInActiveWindow)) {
+                              triggerLock(now, "अभिभावक PIN के बिना Family Control की सेटिंग नहीं बदली जा सकती।")
+                              return
+                          }
+                          continue
+                      }
+
+                      if (isAllAppsLocked) {
+                          triggerLock(now, "अभिभावक द्वारा सभी ऐप्स लॉक किए गए हैं।")
+                          return
+                      } else if (blockedPackages.contains(pkg)) {
+                          triggerLock(now, "अभिभावक द्वारा यह ऐप ब्लॉक किया गया है।")
+                          return
+                      }
                   }
               }
 
-              private fun blockToHome(now: Long, msg: String) {
+              private fun containsSelfProtectionKeyword(root: AccessibilityNodeInfo?): Boolean {
+                  if (root == null) return false
+                  val queue = ArrayDeque<AccessibilityNodeInfo>()
+                  queue.add(root)
+                  var visited = 0
+                  while (queue.isNotEmpty() && visited < 45) {
+                      val node = queue.removeFirst()
+                      visited++
+                      val text = node.text?.toString() ?: ""
+                      val desc = node.contentDescription?.toString() ?: ""
+                      if (text.contains("Family Control", ignoreCase = true) ||
+                          text.contains("com.example.parentalcontrol", ignoreCase = true) ||
+                          desc.contains("Family Control", ignoreCase = true)
+                      ) {
+                          return true
+                      }
+                      for (i in 0 until node.childCount) {
+                          node.getChild(i)?.let { queue.add(it) }
+                      }
+                  }
+                  return false
+              }
+
+              private fun showInstantShieldOverlay() {
+                  if (!Settings.canDrawOverlays(this)) return
+                  Handler(Looper.getMainLooper()).post {
+                      try {
+                          val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                          val layout = LinearLayout(this).apply {
+                              setBackgroundColor(Color.parseColor("#F2121212"))
+                              gravity = Gravity.CENTER
+                              orientation = LinearLayout.VERTICAL
+                              addView(TextView(context).apply {
+                                  text = "🔒 Family Control सक्रिय"
+                                  setTextColor(Color.WHITE)
+                                  textSize = 20f
+                                  gravity = Gravity.CENTER
+                              })
+                          }
+                          val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                          } else {
+                              @Suppress("DEPRECATION")
+                              WindowManager.LayoutParams.TYPE_PHONE
+                          }
+                          val params = WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              WindowManager.LayoutParams.MATCH_PARENT,
+                              overlayType,
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                              PixelFormat.TRANSLUCENT
+                          )
+                          wm.addView(layout, params)
+                          Handler(Looper.getMainLooper()).postDelayed({
+                              try {
+                                  wm.removeViewImmediate(layout)
+                              } catch (_: Exception) {
+                              }
+                          }, 850L)
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun triggerLock(now: Long, reason: String) {
+                  showInstantShieldOverlay()
                   performGlobalAction(GLOBAL_ACTION_HOME)
-                  if (now - lastToastTime > 3000L) {
-                      lastToastTime = now
-                      Handler(Looper.getMainLooper()).post {
-                          Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+                  if (now - lastLockLaunchTime > 850L) {
+                      lastLockLaunchTime = now
+                      try {
+                          val lockIntent = Intent(this, LockActivity::class.java).apply {
+                              putExtra("lock_reason", reason)
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                          }
+                          startActivity(lockIntent)
+                      } catch (_: Exception) {
                       }
                   }
               }
@@ -483,21 +937,31 @@ jobs:
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   startForegroundCompat()
+                  UsageHelper.scheduleWatchdogAlarm(this)
                   startRealtimeSync()
                   return START_STICKY
               }
 
+              override fun onTaskRemoved(rootIntent: Intent?) {
+                  UsageHelper.scheduleWatchdogAlarm(this)
+                  UsageHelper.startMonitorServiceSafely(this)
+                  super.onTaskRemoved(rootIntent)
+              }
+
               private fun startForegroundCompat() {
                   val notification = buildNotification()
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      ServiceCompat.startForeground(
-                          this,
-                          1001,
-                          notification,
-                          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                      )
-                  } else {
-                      startForeground(1001, notification)
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                          ServiceCompat.startForeground(
+                              this,
+                              1001,
+                              notification,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                          )
+                      } else {
+                          startForeground(1001, notification)
+                      }
+                  } catch (_: Exception) {
                   }
               }
 
@@ -508,57 +972,61 @@ jobs:
                       val db = FirebaseFirestore.getInstance()
                       val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
 
-                      val user = try {
-                          auth.currentUser ?: auth.signInAnonymously().await().user
-                      } catch (_: Exception) {
-                          null
-                      } ?: return@launch
+                      var uid: String? = null
+                      while (isActive && uid == null) {
+                          uid = try {
+                              auth.currentUser?.uid ?: auth.signInAnonymously().await().user?.uid
+                          } catch (_: Exception) {
+                              null
+                          }
+                          if (uid == null) delay(10_000L)
+                      }
 
-                      val uid = user.uid
+                      val validUid = uid ?: return@launch
                       docListener?.remove()
-                      docListener = db.collection("devices").document(uid)
+                      docListener = db.collection("devices").document(validUid)
                           .addSnapshotListener { doc, _ ->
                               if (doc != null && doc.exists()) {
-                                  val limit = doc.getLong("dailyLimitMinutes") ?: 120L
                                   val pin = doc.getString("parentPin") ?: "1234"
                                   val lockSettings = doc.getBoolean("lockSettings") ?: false
-                                  @Suppress("UNCHECKED_CAST")
-                                  val blocked = doc.get("blockedPackages") as? List<String> ?: emptyList()
+                                  val lockAllApps = doc.getBoolean("lockAllApps") ?: false
+                                  val blocked = (doc.get("blockedPackages") as? List<*>)
+                                      ?.mapNotNull { it as? String } ?: emptyList()
 
-                                  val (mins, _) = UsageHelper.getTodayScreenTime(this@MonitorForegroundService)
                                   prefs.edit()
                                       .putBoolean("is_child_paired", true)
-                                      .putLong("daily_limit_minutes", limit)
                                       .putString("parent_pin", pin)
                                       .putBoolean("is_settings_locked", lockSettings)
+                                      .putBoolean("is_all_apps_locked", lockAllApps)
                                       .putStringSet("blocked_packages", blocked.toSet())
-                                      .putBoolean("is_time_limit_exceeded", mins >= limit)
                                       .apply()
                               }
                           }
 
                       var loopCount = 0
                       while (isActive) {
+                          UsageHelper.scheduleWatchdogAlarm(this@MonitorForegroundService)
                           if (prefs.getBoolean("is_child_paired", false)) {
-                              val limit = prefs.getLong("daily_limit_minutes", 120L)
-                              val (mins, top) = UsageHelper.getTodayScreenTime(this@MonitorForegroundService)
-                              prefs.edit().putBoolean("is_time_limit_exceeded", mins >= limit).apply()
-
+                              val (batLevel, isCharging) = UsageHelper.getBatteryStatus(this@MonitorForegroundService)
                               val updates = mutableMapOf<String, Any>(
-                                  "usedMinutes" to mins,
-                                  "topApps" to top,
-                                  "lastUpdated" to System.currentTimeMillis()
+                                  "lastUpdated" to System.currentTimeMillis(),
+                                  "batteryLevel" to batLevel,
+                                  "isCharging" to isCharging,
+                                  "permBattery" to UsageHelper.isBatteryOptimizationIgnored(this@MonitorForegroundService),
+                                  "permAccess" to UsageHelper.isAccessibilityEnabled(this@MonitorForegroundService),
+                                  "permAdmin" to UsageHelper.isDeviceAdminActive(this@MonitorForegroundService),
+                                  "permOverlay" to UsageHelper.hasOverlayPermission(this@MonitorForegroundService)
                               )
-                              if (loopCount % 5 == 0) {
+                              if (loopCount % 3 == 0) {
                                   updates["installedApps"] = UsageHelper.getInstalledUserApps(this@MonitorForegroundService)
                               }
                               loopCount++
                               try {
-                                  db.collection("devices").document(uid).update(updates).await()
+                                  db.collection("devices").document(validUid).update(updates).await()
                               } catch (_: Exception) {
                               }
                           }
-                          delay(60_000L)
+                          delay(25_000L)
                       }
                   }
               }
@@ -570,7 +1038,7 @@ jobs:
                           "Family Control 24x7 सुरक्षा",
                           NotificationManager.IMPORTANCE_LOW
                       ).apply {
-                          description = "स्क्रीन टाइम और ऐप लॉक को हर समय सक्रिय रखता है"
+                          description = "ऐप लॉक को हर समय ऑटोमैटिक चालू रखता है"
                       }
                       val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                       nm.createNotificationChannel(channel)
@@ -587,7 +1055,7 @@ jobs:
                   )
                   return NotificationCompat.Builder(this, "family_control_monitor")
                       .setContentTitle("Family Control सक्रिय है")
-                      .setContentText("ऑटो सिंक और ऐप सुरक्षा 24x7 चालू है")
+                      .setContentText("ऑटो ऐप सुरक्षा 24x7 चालू है")
                       .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
                       .setOngoing(true)
                       .setContentIntent(pi)
@@ -597,6 +1065,10 @@ jobs:
               override fun onDestroy() {
                   docListener?.remove()
                   serviceScope.cancel()
+                  val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  if (prefs.getBoolean("is_child_paired", false)) {
+                      UsageHelper.scheduleWatchdogAlarm(this)
+                  }
                   super.onDestroy()
               }
 
@@ -610,14 +1082,44 @@ jobs:
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
-          import androidx.core.content.ContextCompat
 
           class BootReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent?) {
                   val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
                   if (prefs.getBoolean("is_child_paired", false)) {
-                      val serviceIntent = Intent(context, MonitorForegroundService::class.java)
-                      ContextCompat.startForegroundService(context, serviceIntent)
+                      UsageHelper.startMonitorServiceSafely(context)
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/PackageChangeReceiver.kt
+          package com.example.parentalcontrol
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import com.google.firebase.FirebaseApp
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.FirebaseFirestore
+
+          class PackageChangeReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent?) {
+                  val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("is_child_paired", false)) return
+                  UsageHelper.startMonitorServiceSafely(context)
+                  try {
+                      FirebaseApp.initializeApp(context)
+                      val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+                      val apps = UsageHelper.getInstalledUserApps(context)
+                      FirebaseFirestore.getInstance().collection("devices").document(uid)
+                          .update(
+                              mapOf(
+                                  "installedApps" to apps,
+                                  "lastUpdated" to System.currentTimeMillis()
+                              )
+                          )
+                  } catch (_: Exception) {
                   }
               }
           }
@@ -638,7 +1140,9 @@ jobs:
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
           import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
           import androidx.compose.material3.*
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
@@ -647,13 +1151,14 @@ jobs:
           import androidx.compose.ui.text.input.KeyboardType
           import androidx.compose.ui.text.input.PasswordVisualTransformation
           import androidx.compose.ui.unit.dp
-          import androidx.core.content.ContextCompat
+          import androidx.core.view.WindowCompat
           import androidx.lifecycle.Lifecycle
           import androidx.lifecycle.LifecycleEventObserver
           import androidx.lifecycle.compose.LocalLifecycleOwner
           import com.google.firebase.FirebaseApp
           import com.google.firebase.auth.FirebaseAuth
           import com.google.firebase.firestore.FirebaseFirestore
+          import kotlinx.coroutines.delay
           import kotlinx.coroutines.launch
           import kotlinx.coroutines.tasks.await
           import java.security.SecureRandom
@@ -666,18 +1171,24 @@ jobs:
           data class ChildDeviceInfo(
               val id: String,
               val name: String,
-              val dailyLimitMinutes: Long,
-              val usedMinutes: Long,
-              val topApps: String,
               val blockedPackages: List<String>,
               val installedApps: List<AppItem>,
               val parentPin: String,
-              val lockSettings: Boolean
+              val lockSettings: Boolean,
+              val lockAllApps: Boolean,
+              val lastUpdated: Long,
+              val batteryLevel: Int,
+              val isCharging: Boolean,
+              val permBattery: Boolean,
+              val permAccess: Boolean,
+              val permAdmin: Boolean,
+              val permOverlay: Boolean
           )
 
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  WindowCompat.setDecorFitsSystemWindows(window, false)
                   FirebaseApp.initializeApp(this)
                   setContent {
                       MaterialTheme {
@@ -706,68 +1217,96 @@ jobs:
 
               // Parent states
               var pairingCode by remember { mutableStateOf("") }
+              var pairingExpiresAt by remember { mutableStateOf(0L) }
+              var codeRemainingSecs by remember { mutableStateOf(0L) }
               var childList by remember { mutableStateOf<List<ChildDeviceInfo>>(emptyList()) }
               var appSearchQuery by remember { mutableStateOf("") }
+              var appFilterMode by remember { mutableStateOf("all") } // all, locked, unlocked
               var pinEditMap by remember { mutableStateOf>(emptyMap()) }
+              var deviceToDelete by remember { mutableStateOf<ChildDeviceInfo?>(null) }
+              var parentAppLockEnabled by remember { mutableStateOf(prefs.getBoolean("parent_app_lock", false)) }
+              var parentUnlockedThisSession by remember { mutableStateOf(!prefs.getBoolean("parent_app_lock", false)) }
 
               // Child states
               var inputCode by remember { mutableStateOf("") }
               var deviceName by remember { mutableStateOf(Build.MODEL ?: "Child Phone") }
-              var hasUsagePerm by remember { mutableStateOf(UsageHelper.hasUsageStatsPermission(context)) }
               var hasAccessPerm by remember { mutableStateOf(UsageHelper.isAccessibilityEnabled(context)) }
               var hasBatteryPerm by remember { mutableStateOf(UsageHelper.isBatteryOptimizationIgnored(context)) }
-              var autoWizardActive by remember { mutableStateOf(false) }
-              var localUsedMins by remember { mutableStateOf(0L) }
-              var localTopApps by remember { mutableStateOf("सिंक हो रहा है...") }
-              var activeLimitMins by remember { mutableStateOf(prefs.getLong("daily_limit_minutes", 120L)) }
+              var hasAdminPerm by remember { mutableStateOf(UsageHelper.isDeviceAdminActive(context)) }
+              var hasOverlayPerm by remember { mutableStateOf(UsageHelper.hasOverlayPermission(context)) }
+              var autoWizardActive by remember { mutableStateOf(prefs.getBoolean("auto_wizard_pending", false)) }
               var activeBlockedCount by remember { mutableStateOf(0) }
+              var activeAllLocked by remember { mutableStateOf(prefs.getBoolean("is_all_apps_locked", false)) }
 
-              // PIN Dialog for exiting Child Mode
-              var showPinDialog by remember { mutableStateOf(false) }
+              // PIN Dialog (used for exiting Child Mode OR opening protected Parent Mode)
+              var pinDialogTarget by remember { mutableStateOf<String?>(null) } // "exit_child" or "enter_parent"
               var enteredPin by remember { mutableStateOf("") }
               var pinError by remember { mutableStateOf("") }
+              var lockoutUntil by remember { mutableStateOf(prefs.getLong("pin_lockout_until", 0L)) }
+              var lockoutSecs by remember { mutableStateOf(0L) }
 
               val notifLauncher = rememberLauncherForActivityResult(
                   ActivityResultContracts.RequestPermission()
               ) { }
 
-              fun startAlwaysOnService() {
-                  val intent = Intent(context, MonitorForegroundService::class.java)
-                  ContextCompat.startForegroundService(context, intent)
+              LaunchedEffect(lockoutUntil) {
+                  while (System.currentTimeMillis() < lockoutUntil) {
+                      lockoutSecs = ((lockoutUntil - System.currentTimeMillis()) / 1000L) + 1L
+                      delay(500L)
+                  }
+                  lockoutSecs = 0L
+              }
+
+              LaunchedEffect(pairingCode, pairingExpiresAt) {
+                  while (pairingCode.isNotBlank() && System.currentTimeMillis() < pairingExpiresAt) {
+                      codeRemainingSecs = ((pairingExpiresAt - System.currentTimeMillis()) / 1000L) + 1L
+                      delay(1000L)
+                  }
+                  if (pairingCode.isNotBlank() && System.currentTimeMillis() >= pairingExpiresAt) {
+                      pairingCode = ""
+                      codeRemainingSecs = 0L
+                  }
               }
 
               fun refreshPermissionsAndWizard() {
-                  hasUsagePerm = UsageHelper.hasUsageStatsPermission(context)
                   hasAccessPerm = UsageHelper.isAccessibilityEnabled(context)
                   hasBatteryPerm = UsageHelper.isBatteryOptimizationIgnored(context)
+                  hasAdminPerm = UsageHelper.isDeviceAdminActive(context)
+                  hasOverlayPerm = UsageHelper.hasOverlayPermission(context)
 
                   if (autoWizardActive) {
                       when {
                           !hasBatteryPerm -> UsageHelper.openBatteryOptimizationSettings(context)
-                          !hasUsagePerm -> UsageHelper.openUsageAccessSettings(context)
+                          !hasOverlayPerm -> UsageHelper.openOverlaySettings(context)
                           !hasAccessPerm -> UsageHelper.openAccessibilitySettings(context)
+                          !hasAdminPerm -> UsageHelper.openDeviceAdminSettings(context)
                           else -> {
                               autoWizardActive = false
-                              statusMsg = "सभी जरूरी परमिशन चालू हो गई हैं!"
+                              prefs.edit().putBoolean("auto_wizard_pending", false).apply()
+                              statusMsg = "सभी जरूरी परमिशन ऑटोमैटिक चालू हो गई हैं!"
                           }
                       }
                   }
               }
 
-              fun syncChildUsage(childUid: String) {
+              fun syncChildState(childUid: String) {
                   refreshPermissionsAndWizard()
-                  val (mins, top) = UsageHelper.getTodayScreenTime(context)
-                  localUsedMins = mins
-                  localTopApps = top
                   val apps = UsageHelper.getInstalledUserApps(context)
+                  val (batLevel, isCharging) = UsageHelper.getBatteryStatus(context)
                   db.collection("devices").document(childUid).update(
                       mapOf(
-                          "usedMinutes" to mins,
-                          "topApps" to top,
                           "installedApps" to apps,
-                          "lastUpdated" to System.currentTimeMillis()
+                          "lastUpdated" to System.currentTimeMillis(),
+                          "batteryLevel" to batLevel,
+                          "isCharging" to isCharging,
+                          "permBattery" to hasBatteryPerm,
+                          "permAccess" to hasAccessPerm,
+                          "permAdmin" to hasAdminPerm,
+                          "permOverlay" to hasOverlayPerm
                       )
-                  )
+                  ).addOnFailureListener { e ->
+                      statusMsg = "सिंक त्रुटि: ${e.localizedMessage}"
+                  }
               }
 
               DisposableEffect(lifecycleOwner) {
@@ -775,8 +1314,8 @@ jobs:
                       if (event == Lifecycle.Event.ON_RESUME) {
                           refreshPermissionsAndWizard()
                           if (isPaired && uid != null) {
-                              startAlwaysOnService()
-                              syncChildUsage(uid!!)
+                              UsageHelper.startMonitorServiceSafely(context)
+                              syncChildState(uid!!)
                           }
                       }
                   }
@@ -791,13 +1330,28 @@ jobs:
                       if (isPaired && uid != null) {
                           mode = "child"
                           statusMsg = "Child Mode ऑटो-चालू है।"
-                          startAlwaysOnService()
-                          syncChildUsage(uid!!)
+                          UsageHelper.startMonitorServiceSafely(context)
+                          syncChildState(uid!!)
                       } else {
                           statusMsg = "अपना मोड चुनें।"
                       }
                   } catch (e: Exception) {
                       statusMsg = "लॉगिन त्रुटि: ${e.localizedMessage}"
+                  }
+              }
+
+              DisposableEffect(mode, pairingCode) {
+                  if (mode != "parent" || pairingCode.isBlank()) {
+                      onDispose { }
+                  } else {
+                      val codeReg = db.collection("pairingCodes").document(pairingCode)
+                          .addSnapshotListener { snap, _ ->
+                              if (snap != null && snap.getBoolean("used") == true) {
+                                  pairingCode = ""
+                                  statusMsg = "डिवाइस सफलतापूर्वक जुड़ गया है!"
+                              }
+                          }
+                      onDispose { codeReg.remove() }
                   }
               }
 
@@ -814,25 +1368,32 @@ jobs:
                                   return@addSnapshotListener
                               }
                               childList = snap?.documents?.map { doc ->
-                                  @Suppress("UNCHECKED_CAST")
-                                  val blocked = doc.get("blockedPackages") as? List<String> ?: emptyList()
-                                  @Suppress("UNCHECKED_CAST")
-                                  val rawApps = doc.get("installedApps") as? List> ?: emptyList()
-                                  val parsedApps = rawApps.mapNotNull { m ->
-                                      val n = m["name"]
-                                      val p = m["pkg"]
+                                  val blocked = (doc.get("blockedPackages") as? List<*>)
+                                      ?.mapNotNull { it as? String } ?: emptyList()
+                                  val rawApps = doc.get("installedApps") as? List<*> ?: emptyList<Any>()
+                                  val parsedApps = rawApps.mapNotNull { item ->
+                                      val map = item as? Map<*, *>
+                                      val n = map?.get("name") as? String
+                                      val p = map?.get("pkg") as? String
                                       if (n != null && p != null) AppItem(n, p) else null
                                   }
+                                  val pin = doc.getString("parentPin") ?: "1234"
+                                  prefs.edit().putString("parent_pin", pin).apply()
                                   ChildDeviceInfo(
                                       id = doc.id,
                                       name = doc.getString("deviceName") ?: "Child Phone",
-                                      dailyLimitMinutes = doc.getLong("dailyLimitMinutes") ?: 120L,
-                                      usedMinutes = doc.getLong("usedMinutes") ?: 0L,
-                                      topApps = doc.getString("topApps") ?: "कोई डेटा नहीं",
                                       blockedPackages = blocked,
                                       installedApps = parsedApps,
-                                      parentPin = doc.getString("parentPin") ?: "1234",
-                                      lockSettings = doc.getBoolean("lockSettings") ?: false
+                                      parentPin = pin,
+                                      lockSettings = doc.getBoolean("lockSettings") ?: false,
+                                      lockAllApps = doc.getBoolean("lockAllApps") ?: false,
+                                      lastUpdated = doc.getLong("lastUpdated") ?: 0L,
+                                      batteryLevel = (doc.getLong("batteryLevel") ?: -1L).toInt(),
+                                      isCharging = doc.getBoolean("isCharging") ?: false,
+                                      permBattery = doc.getBoolean("permBattery") ?: false,
+                                      permAccess = doc.getBoolean("permAccess") ?: false,
+                                      permAdmin = doc.getBoolean("permAdmin") ?: false,
+                                      permOverlay = doc.getBoolean("permOverlay") ?: false
                                   )
                               } ?: emptyList()
                           }
@@ -843,120 +1404,196 @@ jobs:
                           .addSnapshotListener { doc, _ ->
                               if (doc != null && doc.exists()) {
                                   isPaired = true
-                                  val limit = doc.getLong("dailyLimitMinutes") ?: 120L
                                   val pin = doc.getString("parentPin") ?: "1234"
                                   val lockSettings = doc.getBoolean("lockSettings") ?: false
-                                  activeLimitMins = limit
-                                  @Suppress("UNCHECKED_CAST")
-                                  val blocked = doc.get("blockedPackages") as? List<String> ?: emptyList()
+                                  val lockAllApps = doc.getBoolean("lockAllApps") ?: false
+                                  activeAllLocked = lockAllApps
+                                  val blocked = (doc.get("blockedPackages") as? List<*>)
+                                      ?.mapNotNull { it as? String } ?: emptyList()
                                   activeBlockedCount = blocked.size
-
-                                  val (mins, top) = UsageHelper.getTodayScreenTime(context)
-                                  localUsedMins = mins
-                                  localTopApps = top
 
                                   prefs.edit()
                                       .putBoolean("is_child_paired", true)
-                                      .putLong("daily_limit_minutes", limit)
                                       .putString("parent_pin", pin)
                                       .putBoolean("is_settings_locked", lockSettings)
+                                      .putBoolean("is_all_apps_locked", lockAllApps)
                                       .putStringSet("blocked_packages", blocked.toSet())
-                                      .putBoolean("is_time_limit_exceeded", mins >= limit)
                                       .apply()
 
-                                  startAlwaysOnService()
+                                  UsageHelper.startMonitorServiceSafely(context)
+                              } else if (doc != null && !doc.exists() && isPaired) {
+                                  isPaired = false
+                                  prefs.edit().putBoolean("is_child_paired", false).apply()
+                                  statusMsg = "अभिभावक द्वारा यह डिवाइस हटा दिया गया है।"
                               }
                           }
                       onDispose { reg.remove() }
                   }
               }
 
-              if (showPinDialog) {
+              if (deviceToDelete != null) {
+                  val target = deviceToDelete!!
                   AlertDialog(
-                      onDismissRequest = { showPinDialog = false },
-                      title = { Text("Parent PIN दर्ज करें") },
-                      text = {
-                          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                              Text("Child Mode से बाहर निकलने के लिए 4-अंकीय PIN डालें (डिफ़ॉल्ट: 1234):")
-                              OutlinedTextField(
-                                  value = enteredPin,
-                                  onValueChange = { enteredPin = it.filter(Char::isDigit).take(4) },
-                                  visualTransformation = PasswordVisualTransformation(),
-                                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                  label = { Text("4-अंकीय PIN") }
-                              )
-                              if (pinError.isNotEmpty()) {
-                                  Text(pinError, color = MaterialTheme.colorScheme.error)
-                              }
-                          }
-                      },
+                      onDismissRequest = { deviceToDelete = null },
+                      title = { Text("डिवाइस हटाएं?") },
+                      text = { Text("क्या आप '${target.name}' को अपनी लिस्ट से हटाना चाहते हैं?") },
                       confirmButton = {
                           Button(onClick = {
-                              val savedPin = prefs.getString("parent_pin", "1234") ?: "1234"
-                              if (enteredPin == savedPin) {
-                                  showPinDialog = false
-                                  enteredPin = ""
-                                  pinError = ""
-                                  mode = null
-                                  statusMsg = "अपना मोड चुनें।"
-                              } else {
-                                  pinError = "गलत PIN!"
-                              }
-                          }) { Text("पुष्टि करें") }
+                              db.collection("devices").document(target.id).delete()
+                              deviceToDelete = null
+                              statusMsg = "${target.name} को हटा दिया गया।"
+                          }) { Text("हटाएं") }
                       },
                       dismissButton = {
-                          TextButton(onClick = { showPinDialog = false }) { Text("रद्द करें") }
+                          TextButton(onClick = { deviceToDelete = null }) { Text("रद्द करें") }
                       }
                   )
               }
 
-              Column(
-                  modifier = Modifier.fillMaxSize().padding(16.dp),
-                  verticalArrangement = Arrangement.spacedBy(10.dp)
-              ) {
-                  Text("Family Control", style = MaterialTheme.typography.headlineSmall)
-                  Text(statusMsg, style = MaterialTheme.typography.bodyMedium)
-
-                  if (uid == null) {
-                      CircularProgressIndicator()
-                      return@Column
-                  }
-
-                  if (mode == null) {
-                      Button(
-                          onClick = { mode = "parent"; statusMsg = "Parent Mode चालू है।" },
-                          modifier = Modifier.fillMaxWidth()
-                      ) { Text("Parent Mode (अभिभावक)") }
-
-                      OutlinedButton(
-                          onClick = {
-                              mode = "child"
-                              statusMsg = "Child Mode चालू है।"
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                  notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+              if (pinDialogTarget != null) {
+                  AlertDialog(
+                      onDismissRequest = { pinDialogTarget = null },
+                      title = { Text("Parent PIN दर्ज करें") },
+                      text = {
+                          Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text("आगे बढ़ने के लिए 4-अंकीय Parent PIN डालें (डिफ़ॉल्ट: 1234):")
+                              if (lockoutSecs > 0L) {
+                                  Text(
+                                      "कई बार गलत PIN डाला गया। $lockoutSecs सेकंड प्रतीक्षा करें।",
+                                      color = MaterialTheme.colorScheme.error
+                                  )
+                              } else {
+                                  OutlinedTextField(
+                                      value = enteredPin,
+                                      onValueChange = { enteredPin = it.filter(Char::isDigit).take(4) },
+                                      visualTransformation = PasswordVisualTransformation(),
+                                      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                      label = { Text("4-अंकीय PIN") }
+                                  )
+                                  if (pinError.isNotEmpty()) {
+                                      Text(pinError, color = MaterialTheme.colorScheme.error)
+                                  }
                               }
-                              if (isPaired) {
-                                  startAlwaysOnService()
-                                  syncChildUsage(uid!!)
-                              }
-                          },
-                          modifier = Modifier.fillMaxWidth()
-                      ) { Text("Child Mode (बच्चे का फोन)") }
-                  } else {
-                      TextButton(onClick = {
-                          if (mode == "child" && isPaired) {
-                              enteredPin = ""
-                              pinError = ""
-                              showPinDialog = true
-                          } else {
-                              mode = null
-                              statusMsg = "अपना मोड चुनें।"
                           }
-                      }) {
-                          Text(if (mode == "child" && isPaired) "🔒 मोड बदलें (PIN)" else "← मोड बदलें")
+                      },
+                      confirmButton = {
+                          Button(
+                              enabled = lockoutSecs == 0L && enteredPin.length == 4,
+                              onClick = {
+                                  val savedPin = prefs.getString("parent_pin", "1234") ?: "1234"
+                                  if (enteredPin == savedPin) {
+                                      prefs.edit().putInt("wrong_pin_count", 0).apply()
+                                      val target = pinDialogTarget
+                                      pinDialogTarget = null
+                                      enteredPin = ""
+                                      pinError = ""
+                                      if (target == "enter_parent") {
+                                          parentUnlockedThisSession = true
+                                          mode = "parent"
+                                          statusMsg = "Parent Mode चालू है।"
+                                      } else {
+                                          mode = null
+                                          statusMsg = "अपना मोड चुनें।"
+                                      }
+                                  } else {
+                                      val wrongs = prefs.getInt("wrong_pin_count", 0) + 1
+                                      if (wrongs >= 5) {
+                                          val until = System.currentTimeMillis() + 30_000L
+                                          prefs.edit()
+                                              .putInt("wrong_pin_count", 0)
+                                              .putLong("pin_lockout_until", until)
+                                              .apply()
+                                          lockoutUntil = until
+                                          enteredPin = ""
+                                          pinError = ""
+                                      } else {
+                                          prefs.edit().putInt("wrong_pin_count", wrongs).apply()
+                                          pinError = "गलत PIN! (${5 - wrongs} प्रयास शेष)"
+                                      }
+                                  }
+                              }
+                          ) { Text("पुष्टि करें") }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = { pinDialogTarget = null }) { Text("रद्द करें") }
+                      }
+                  )
+              }
+
+              Scaffold(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .statusBarsPadding()
+                      .navigationBarsPadding()
+              ) { innerPadding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(innerPadding)
+                          .padding(horizontal = 16.dp, vertical = 12.dp),
+                      verticalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      Spacer(modifier = Modifier.height(6.dp))
+                      Text("Family Control", style = MaterialTheme.typography.headlineSmall)
+                      Text(statusMsg, style = MaterialTheme.typography.bodyMedium)
+
+                      if (uid == null) {
+                          CircularProgressIndicator()
+                          return@Column
                       }
 
-                      if (mode == "parent") {
+                      if (mode == null) {
+                          Button(
+                              onClick = {
+                                  if (parentAppLockEnabled && !parentUnlockedThisSession) {
+                                      enteredPin = ""
+                                      pinError = ""
+                                      pinDialogTarget = "enter_parent"
+                                  } else {
+                                      mode = "parent"
+                                      statusMsg = "Parent Mode चालू है।"
+                                  }
+                              },
+                              modifier = Modifier.fillMaxWidth()
+                          ) { Text("Parent Mode (अभिभावक)") }
+
+                          OutlinedButton(
+                              onClick = {
+                                  mode = "child"
+                                  statusMsg = "Child Mode चालू है।"
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                      notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                  }
+                                  if (isPaired) {
+                                      UsageHelper.startMonitorServiceSafely(context)
+                                      syncChildState(uid!!)
+                                  }
+                              },
+                              modifier = Modifier.fillMaxWidth()
+                          ) { Text("Child Mode (बच्चे का फोन)") }
+                      } else if (mode == "parent") {
+                          TextButton(onClick = {
+                              mode = null
+                              statusMsg = "अपना मोड चुनें।"
+                          }) {
+                              Text("← मोड बदलें")
+                          }
+
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween,
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
+                              Text("🔐 Parent ऐप खोलते समय PIN मांगें", style = MaterialTheme.typography.bodyMedium)
+                              Switch(
+                                  checked = parentAppLockEnabled,
+                                  onCheckedChange = { checked ->
+                                      parentAppLockEnabled = checked
+                                      prefs.edit().putBoolean("parent_app_lock", checked).apply()
+                                  }
+                              )
+                          }
+
                           Button(
                               enabled = !busy,
                               modifier = Modifier.fillMaxWidth(),
@@ -965,16 +1602,18 @@ jobs:
                                       busy = true
                                       try {
                                           val code = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
+                                          val exp = System.currentTimeMillis() + 600_000L
                                           db.collection("pairingCodes").document(code).set(
                                               mapOf(
                                                   "parentUid" to uid,
                                                   "childUid" to null,
                                                   "used" to false,
-                                                  "expiresAt" to System.currentTimeMillis() + 600_000L
+                                                  "expiresAt" to exp
                                               )
                                           ).await()
                                           pairingCode = code
-                                          statusMsg = "यह कोड 10 मिनट तक वैध है:"
+                                          pairingExpiresAt = exp
+                                          statusMsg = "नया पेयरिंग कोड तैयार है:"
                                       } catch (e: Exception) {
                                           statusMsg = "त्रुटि: ${e.localizedMessage}"
                                       } finally {
@@ -985,14 +1624,20 @@ jobs:
                           ) { Text("6-अंकीय पेयरिंग कोड बनाएँ") }
 
                           if (pairingCode.isNotBlank()) {
+                              val mm = codeRemainingSecs / 60L
+                              val ss = (codeRemainingSecs % 60L).toString().padStart(2, '0')
                               Card(modifier = Modifier.fillMaxWidth()) {
                                   Column(modifier = Modifier.padding(12.dp)) {
                                       Text("पेयरिंग कोड: $pairingCode", style = MaterialTheme.typography.headlineMedium)
+                                      Text("शेष समय: $mm:$ss", style = MaterialTheme.typography.bodySmall)
                                   }
                               }
                           }
 
-                          LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                          LazyColumn(
+                              modifier = Modifier.weight(1f),
+                              verticalArrangement = Arrangement.spacedBy(12.dp)
+                          ) {
                               items(childList) { child ->
                                   val fallbackApps = listOf(
                                       AppItem("YouTube", "com.google.android.youtube"),
@@ -1001,34 +1646,62 @@ jobs:
                                       AppItem("Chrome", "com.android.chrome"),
                                       AppItem("Play Store", "com.android.vending")
                                   )
-                                  val displayApps = (if (child.installedApps.isNotEmpty()) child.installedApps else fallbackApps)
+                                  val baseApps = if (child.installedApps.isNotEmpty()) child.installedApps else fallbackApps
+                                  val displayApps = baseApps
                                       .filter { appSearchQuery.isBlank() || it.name.contains(appSearchQuery, ignoreCase = true) }
+                                      .filter { app ->
+                                          when (appFilterMode) {
+                                              "locked" -> child.blockedPackages.contains(app.pkg)
+                                              "unlocked" -> !child.blockedPackages.contains(app.pkg)
+                                              else -> true
+                                          }
+                                      }
 
                                   val pinDraft = pinEditMap[child.id] ?: child.parentPin
+                                  val minsAgo = if (child.lastUpdated > 0L) {
+                                      ((System.currentTimeMillis() - child.lastUpdated) / 60_000L).coerceAtLeast(0L)
+                                  } else -1L
+                                  val syncBadge = when {
+                                      minsAgo < 0L -> "🟡 सिंक प्रतीक्षारत"
+                                      minsAgo <= 2L -> "🟢 ऑनलाइन (अभी सिंक हुआ)"
+                                      minsAgo <= 10L -> "🟡 $minsAgo मि. पहले सिंक"
+                                      else -> "🔴 ऑफलाइन ($minsAgo मि. पहले)"
+                                  }
+                                  val batText = if (child.batteryLevel >= 0) {
+                                      " | 🔋 ${child.batteryLevel}%${if (child.isCharging) " ⚡" else ""}"
+                                  } else ""
 
                                   Card(modifier = Modifier.fillMaxWidth()) {
                                       Column(
                                           modifier = Modifier.padding(14.dp),
                                           verticalArrangement = Arrangement.spacedBy(8.dp)
                                       ) {
-                                          Text(child.name, style = MaterialTheme.typography.titleMedium)
-                                          Text("आज का स्क्रीन टाइम: ${child.usedMinutes} / ${child.dailyLimitMinutes} मिनट")
-                                          Text("ज्यादा चले ऐप्स: ${child.topApps}", style = MaterialTheme.typography.bodySmall)
+                                          Row(
+                                              modifier = Modifier.fillMaxWidth(),
+                                              horizontalArrangement = Arrangement.SpaceBetween,
+                                              verticalAlignment = Alignment.CenterVertically
+                                          ) {
+                                              Text(child.name, style = MaterialTheme.typography.titleMedium)
+                                              TextButton(onClick = { deviceToDelete = child }) {
+                                                  Text("हटाएं", color = MaterialTheme.colorScheme.error)
+                                              }
+                                          }
 
-                                          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                              OutlinedButton(onClick = {
-                                                  val newLimit = (child.dailyLimitMinutes - 30L).coerceAtLeast(15L)
-                                                  db.collection("devices").document(child.id).update("dailyLimitMinutes", newLimit)
-                                              }) { Text("-30 मि.") }
+                                          Text("$syncBadge$batText", style = MaterialTheme.typography.bodySmall)
+                                          Text(
+                                              "परमिशन: बैटरी ${if (child.permBattery) "✔" else "✖"} | " +
+                                                      "पॉप-अप ${if (child.permOverlay) "✔" else "✖"} | " +
+                                                      "लॉक ${if (child.permAccess) "✔" else "✖"} | " +
+                                                      "Admin ${if (child.permAdmin) "✔" else "✖"}",
+                                              style = MaterialTheme.typography.bodySmall
+                                          )
 
-                                              OutlinedButton(onClick = {
-                                                  val newLimit = child.dailyLimitMinutes + 30L
-                                                  db.collection("devices").document(child.id).update("dailyLimitMinutes", newLimit)
-                                              }) { Text("+30 मि.") }
-
-                                              OutlinedButton(onClick = {
-                                                  db.collection("devices").document(child.id).update("dailyLimitMinutes", 120L)
-                                              }) { Text("2 घंटे सेट") }
+                                          if (child.parentPin == "1234") {
+                                              Text(
+                                                  "⚠️ सुरक्षा चेतावनी: अभी डिफ़ॉल्ट PIN (1234) चालू है—नीचे इसे बदलें।",
+                                                  color = MaterialTheme.colorScheme.error,
+                                                  style = MaterialTheme.typography.bodySmall
+                                              )
                                           }
 
                                           HorizontalDivider()
@@ -1039,13 +1712,34 @@ jobs:
                                               verticalAlignment = Alignment.CenterVertically
                                           ) {
                                               Column(modifier = Modifier.weight(1f)) {
-                                                  Text("Settings ऐप लॉक करें", style = MaterialTheme.typography.labelLarge)
+                                                  Text("🔒 सभी ऐप्स एक साथ लॉक करें", style = MaterialTheme.typography.labelLarge)
+                                                  Text("एक स्विच से बच्चे के फोन के सारे ऐप्स बंद करें", style = MaterialTheme.typography.bodySmall)
+                                              }
+                                              Switch(
+                                                  checked = child.lockAllApps,
+                                                  onCheckedChange = { checked ->
+                                                      db.collection("devices").document(child.id)
+                                                          .update("lockAllApps", checked)
+                                                          .addOnFailureListener { statusMsg = "अपडेट विफल: इंटरनेट जांचें" }
+                                                  }
+                                              )
+                                          }
+
+                                          Row(
+                                              modifier = Modifier.fillMaxWidth(),
+                                              horizontalArrangement = Arrangement.SpaceBetween,
+                                              verticalAlignment = Alignment.CenterVertically
+                                          ) {
+                                              Column(modifier = Modifier.weight(1f)) {
+                                                  Text("⚙️ Settings ऐप लॉक करें", style = MaterialTheme.typography.labelLarge)
                                                   Text("बच्चा परमिशन बंद या ऐप डिलीट नहीं कर पाएगा", style = MaterialTheme.typography.bodySmall)
                                               }
                                               Switch(
                                                   checked = child.lockSettings,
                                                   onCheckedChange = { checked ->
-                                                      db.collection("devices").document(child.id).update("lockSettings", checked)
+                                                      db.collection("devices").document(child.id)
+                                                          .update("lockSettings", checked)
+                                                          .addOnFailureListener { statusMsg = "अपडेट विफल: इंटरनेट जांचें" }
                                                   }
                                               )
                                           }
@@ -1066,14 +1760,49 @@ jobs:
                                               Button(
                                                   enabled = pinDraft.length == 4,
                                                   onClick = {
-                                                      db.collection("devices").document(child.id).update("parentPin", pinDraft)
-                                                      statusMsg = "नया PIN ($pinDraft) सेव हो गया!"
+                                                      db.collection("devices").document(child.id)
+                                                          .update("parentPin", pinDraft)
+                                                          .addOnSuccessListener { statusMsg = "नया PIN ($pinDraft) सेव हो गया!" }
+                                                          .addOnFailureListener { statusMsg = "PIN सेव विफल: इंटरनेट जांचें" }
                                                   }
                                               ) { Text("PIN सेव") }
                                           }
 
                                           HorizontalDivider()
-                                          Text("सभी ऐप्स लॉक कंट्रोल (${displayApps.size}):", style = MaterialTheme.typography.labelLarge)
+
+                                          Row(
+                                              modifier = Modifier.fillMaxWidth(),
+                                              horizontalArrangement = Arrangement.SpaceBetween,
+                                              verticalAlignment = Alignment.CenterVertically
+                                          ) {
+                                              Text("ऐप्स (${displayApps.size}):", style = MaterialTheme.typography.labelLarge)
+                                              if (child.blockedPackages.isNotEmpty()) {
+                                                  TextButton(onClick = {
+                                                      db.collection("devices").document(child.id)
+                                                          .update("blockedPackages", emptyList<String>())
+                                                  }) {
+                                                      Text("सभी अनलॉक करें (${child.blockedPackages.size})")
+                                                  }
+                                              }
+                                          }
+
+                                          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                              FilterChip(
+                                                  selected = appFilterMode == "all",
+                                                  onClick = { appFilterMode = "all" },
+                                                  label = { Text("सभी") }
+                                              )
+                                              FilterChip(
+                                                  selected = appFilterMode == "locked",
+                                                  onClick = { appFilterMode = "locked" },
+                                                  label = { Text("लॉक (${child.blockedPackages.size})") }
+                                              )
+                                              FilterChip(
+                                                  selected = appFilterMode == "unlocked",
+                                                  onClick = { appFilterMode = "unlocked" },
+                                                  label = { Text("अनलॉक") }
+                                              )
+                                          }
 
                                           OutlinedTextField(
                                               value = appSearchQuery,
@@ -1098,7 +1827,9 @@ jobs:
                                                           } else {
                                                               child.blockedPackages - app.pkg
                                                           }
-                                                          db.collection("devices").document(child.id).update("blockedPackages", updated)
+                                                          db.collection("devices").document(child.id)
+                                                              .update("blockedPackages", updated)
+                                                              .addOnFailureListener { statusMsg = "अपडेट विफल: इंटरनेट जांचें" }
                                                       }
                                                   )
                                               }
@@ -1108,130 +1839,190 @@ jobs:
                               }
                           }
                       } else {
-                          if (!isPaired) {
-                              OutlinedTextField(
-                                  value = deviceName,
-                                  onValueChange = { deviceName = it },
-                                  label = { Text("बच्चे के फोन का नाम") },
-                                  modifier = Modifier.fillMaxWidth()
-                              )
-                              OutlinedTextField(
-                                  value = inputCode,
-                                  onValueChange = { inputCode = it.filter(Char::isDigit).take(6) },
-                                  label = { Text("6-अंकीय पेयरिंग कोड") },
-                                  modifier = Modifier.fillMaxWidth()
-                              )
-                              Button(
-                                  enabled = !busy && inputCode.length == 6,
-                                  modifier = Modifier.fillMaxWidth(),
-                                  onClick = {
-                                      scope.launch {
-                                          busy = true
-                                          try {
-                                              val codeRef = db.collection("pairingCodes").document(inputCode)
-                                              val snap = codeRef.get().await()
-                                              val parentUid = snap.getString("parentUid")
-                                              val used = snap.getBoolean("used") ?: true
-                                              val exp = snap.getLong("expiresAt") ?: 0L
+                          Column(
+                              modifier = Modifier
+                                  .weight(1f)
+                                  .verticalScroll(rememberScrollState()),
+                              verticalArrangement = Arrangement.spacedBy(10.dp)
+                          ) {
+                              if (!isPaired) {
+                                  TextButton(onClick = { mode = null; statusMsg = "अपना मोड चुनें।" }) {
+                                      Text("← मोड बदलें")
+                                  }
+                                  OutlinedTextField(
+                                      value = deviceName,
+                                      onValueChange = { deviceName = it },
+                                      label = { Text("बच्चे के फोन का नाम") },
+                                      modifier = Modifier.fillMaxWidth()
+                                  )
+                                  OutlinedTextField(
+                                      value = inputCode,
+                                      onValueChange = { inputCode = it.filter(Char::isDigit).take(6) },
+                                      label = { Text("6-अंकीय पेयरिंग कोड") },
+                                      modifier = Modifier.fillMaxWidth()
+                                  )
+                                  Button(
+                                      enabled = !busy && inputCode.length == 6,
+                                      modifier = Modifier.fillMaxWidth(),
+                                      onClick = {
+                                          scope.launch {
+                                              busy = true
+                                              try {
+                                                  val codeRef = db.collection("pairingCodes").document(inputCode)
+                                                  val snap = codeRef.get().await()
+                                                  val parentUid = snap.getString("parentUid")
+                                                  val used = snap.getBoolean("used") ?: true
+                                                  val exp = snap.getLong("expiresAt") ?: 0L
 
-                                              if (!snap.exists() || used || System.currentTimeMillis() > exp || parentUid.isNullOrBlank()) {
-                                                  statusMsg = "कोड अमान्य है या समय समाप्त हो गया है।"
-                                                  return@launch
+                                                  if (!snap.exists() || used || System.currentTimeMillis() > exp || parentUid.isNullOrBlank()) {
+                                                      statusMsg = "कोड अमान्य है या समय समाप्त हो गया है।"
+                                                      return@launch
+                                                  }
+
+                                                  val apps = UsageHelper.getInstalledUserApps(context)
+                                                  val (batLevel, isCharging) = UsageHelper.getBatteryStatus(context)
+                                                  codeRef.update(mapOf("used" to true, "childUid" to uid)).await()
+                                                  db.collection("devices").document(uid!!).set(
+                                                      mapOf(
+                                                          "childUid" to uid,
+                                                          "parentUid" to parentUid,
+                                                          "deviceName" to deviceName.ifBlank { "Child Phone" },
+                                                          "pairedCode" to inputCode,
+                                                          "blockedPackages" to emptyList<String>(),
+                                                          "installedApps" to apps,
+                                                          "parentPin" to "1234",
+                                                          "lockSettings" to false,
+                                                          "lockAllApps" to false,
+                                                          "batteryLevel" to batLevel,
+                                                          "isCharging" to isCharging,
+                                                          "lastUpdated" to System.currentTimeMillis()
+                                                      )
+                                                  ).await()
+
+                                                  isPaired = true
+                                                  autoWizardActive = true
+                                                  prefs.edit()
+                                                      .putBoolean("is_child_paired", true)
+                                                      .putBoolean("auto_wizard_pending", true)
+                                                      .apply()
+                                                  inputCode = ""
+                                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                      notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                                  }
+                                                  UsageHelper.startMonitorServiceSafely(context)
+                                                  syncChildState(uid!!)
+                                              } catch (e: Exception) {
+                                                  statusMsg = "लिंक त्रुटि: ${e.localizedMessage}"
+                                              } finally {
+                                                  busy = false
                                               }
-
-                                              val apps = UsageHelper.getInstalledUserApps(context)
-                                              codeRef.update(mapOf("used" to true, "childUid" to uid)).await()
-                                              db.collection("devices").document(uid!!).set(
-                                                  mapOf(
-                                                      "childUid" to uid,
-                                                      "parentUid" to parentUid,
-                                                      "deviceName" to deviceName.ifBlank { "Child Phone" },
-                                                      "pairedCode" to inputCode,
-                                                      "dailyLimitMinutes" to 120L,
-                                                      "usedMinutes" to 0L,
-                                                      "topApps" to "अभी जुड़ा है",
-                                                      "blockedPackages" to emptyList<String>(),
-                                                      "installedApps" to apps,
-                                                      "parentPin" to "1234",
-                                                      "lockSettings" to false
-                                                  )
-                                              ).await()
-
-                                              isPaired = true
-                                              prefs.edit().putBoolean("is_child_paired", true).apply()
-                                              inputCode = ""
-                                              statusMsg = "डिवाइस लिंक हो गया! नीचे 'सभी परमिशन एक साथ सेट करें' दबाएं।"
-                                              startAlwaysOnService()
-                                              syncChildUsage(uid!!)
-                                          } catch (e: Exception) {
-                                              statusMsg = "लिंक त्रुटि: ${e.localizedMessage}"
-                                          } finally {
-                                              busy = false
                                           }
                                       }
+                                  ) { Text("डिवाइस लिंक करें") }
+                              } else {
+                                  Card(modifier = Modifier.fillMaxWidth()) {
+                                      Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                          Text("स्टेटस: 24x7 ऑटो-ऐप लॉक चालू ✔", style = MaterialTheme.typography.titleMedium)
+                                          Text(
+                                              if (activeAllLocked) "मोड: सभी ऐप्स लॉक हैं"
+                                              else "लॉक किए गए ऐप्स: $activeBlockedCount"
+                                          )
+                                      }
                                   }
-                              ) { Text("डिवाइस लिंक करें") }
-                          } else {
-                              Card(modifier = Modifier.fillMaxWidth()) {
-                                  Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                      Text("स्टेटस: 24x7 ऑटो-मॉनिटर चालू ✔", style = MaterialTheme.typography.titleMedium)
-                                      Text("आज का स्क्रीन टाइम: $localUsedMins / $activeLimitMins मिनट")
-                                      Text("लॉक किए गए ऐप्स: $activeBlockedCount")
-                                      Text("उपयोग विवरण: $localTopApps", style = MaterialTheme.typography.bodySmall)
-                                  }
-                              }
 
-                              if (!hasBatteryPerm || !hasUsagePerm || !hasAccessPerm) {
-                                  Button(
-                                      onClick = {
-                                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                              notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                          }
-                                          autoWizardActive = true
-                                          refreshPermissionsAndWizard()
-                                      },
+                                  if (!hasBatteryPerm || !hasOverlayPerm || !hasAccessPerm || !hasAdminPerm) {
+                                      Button(
+                                          onClick = {
+                                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                  notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                              }
+                                              autoWizardActive = true
+                                              prefs.edit().putBoolean("auto_wizard_pending", true).apply()
+                                              refreshPermissionsAndWizard()
+                                          },
+                                          modifier = Modifier.fillMaxWidth()
+                                      ) {
+                                          Text("⚡ सभी परमिशन ऑटो-सेट करें (Auto-Setup)")
+                                      }
+                                  }
+
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openBatteryOptimizationSettings(context) },
                                       modifier = Modifier.fillMaxWidth()
                                   ) {
-                                      Text("⚡ सभी परमिशन एक साथ सेट करें (Auto-Setup)")
+                                      Text(if (hasBatteryPerm) "1. बैकग्राउंड बैटरी: चालू है ✔" else "1. बैकग्राउंड बैटरी छूट दें")
                                   }
-                              }
 
-                              OutlinedButton(
-                                  onClick = { UsageHelper.openBatteryOptimizationSettings(context) },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text(if (hasBatteryPerm) "1. बैकग्राउंड बैटरी: चालू है ✔" else "1. बैकग्राउंड बैटरी छूट दें")
-                              }
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openOverlaySettings(context) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text(if (hasOverlayPerm) "2. लॉक स्क्रीन पॉप-अप: चालू है ✔" else "2. लॉक स्क्रीन पॉप-अप अनुमति दें")
+                                  }
 
-                              OutlinedButton(
-                                  onClick = { UsageHelper.openUsageAccessSettings(context) },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text(if (hasUsagePerm) "2. स्क्रीन टाइम परमिशन: चालू है ✔" else "2. स्क्रीन टाइम परमिशन दें")
-                              }
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openAccessibilitySettings(context) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text(if (hasAccessPerm) "3. ऐप लॉक परमिशन: चालू है ✔" else "3. ऐप लॉक परमिशन दें")
+                                  }
 
-                              OutlinedButton(
-                                  onClick = { UsageHelper.openAccessibilitySettings(context) },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text(if (hasAccessPerm) "3. ऐप लॉक परमिशन: चालू है ✔" else "3. ऐप लॉक परमिशन दें")
-                              }
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openDeviceAdminSettings(context) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text(if (hasAdminPerm) "4. अनइंस्टॉल सुरक्षा (Admin): चालू है ✔" else "4. अनइंस्टॉल सुरक्षा चालू करें")
+                                  }
 
-                              OutlinedButton(
-                                  onClick = { UsageHelper.openAutostartOrAppInfo(context) },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text("4. Redmi Autostart चालू करें (रीस्टार्ट सुरक्षा)")
-                              }
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openAutostartOrAppInfo(context) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("5. Redmi Autostart चालू करें (रीस्टार्ट सुरक्षा)")
+                                  }
 
-                              Button(
-                                  onClick = {
-                                      startAlwaysOnService()
-                                      syncChildUsage(uid!!)
-                                  },
-                                  modifier = Modifier.fillMaxWidth()
-                              ) {
-                                  Text("रिपोर्ट अभी सिंक करें")
+                                  OutlinedButton(
+                                      onClick = { UsageHelper.openMiuiOtherPermissions(context) },
+                                      modifier = Modifier.fillMaxWidth()
+                                  ) {
+                                      Text("6. Redmi बैकग्राउंड पॉप-अप (Display pop-up windows)")
+                                  }
+
+                                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Button(
+                                          onClick = {
+                                              UsageHelper.startMonitorServiceSafely(context)
+                                              syncChildState(uid!!)
+                                          },
+                                          modifier = Modifier.weight(1f)
+                                      ) {
+                                          Text("अभी सिंक करें")
+                                      }
+
+                                      OutlinedButton(
+                                          onClick = {
+                                              val testIntent = Intent(context, LockActivity::class.java).apply {
+                                                  putExtra("lock_reason", "टेस्ट सफल! बच्चे के फोन पर लॉक स्क्रीन सही काम कर रही है।")
+                                              }
+                                              context.startActivity(testIntent)
+                                          },
+                                          modifier = Modifier.weight(1f)
+                                      ) {
+                                          Text("🧪 लॉक टेस्ट करें")
+                                      }
+                                  }
+
+                                  Spacer(modifier = Modifier.height(12.dp))
+                                  TextButton(
+                                      onClick = {
+                                          enteredPin = ""
+                                          pinError = ""
+                                          pinDialogTarget = "exit_child"
+                                      },
+                                      modifier = Modifier.align(Alignment.CenterHorizontally)
+                                  ) {
+                                      Text("🔒 अभिभावक मोड बदलें (PIN)", style = MaterialTheme.typography.bodySmall)
+                                  }
                               }
                           }
                       }
