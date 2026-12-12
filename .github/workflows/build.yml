@@ -240,10 +240,6 @@ jobs:
                   return new ArrayDeque();
               }
 
-              public static String[] emptyStrings() {
-                  return new String[0];
-              }
-
               public static String[] stringArray(Object obj) {
                   ArrayList out = new ArrayList();
                   if (obj instanceof List) {
@@ -427,7 +423,7 @@ jobs:
                   val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
                   if (!prefs.getBoolean("is_child_paired", false)) return
 
-                  val isReplacing = intent.getBooleanExtra(Intent.EXTRA_REPLACED, false)
+                  val isReplacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
                   if (action == Intent.ACTION_PACKAGE_REMOVED && isReplacing) return
 
                   val pending = goAsync()
@@ -648,7 +644,7 @@ jobs:
                       @Suppress("DEPRECATION")
                       val info = wm.connectionInfo
                       var ssid = info?.ssid?.replace("\"", "") ?: ""
-                      if (ssid.isBlank() || ssid.equals("<unknown ssid>", true)) {
+                      if (ssid.isBlank() || ssid.contains("unknown ssid", true)) {
                           ssid = if (!isLocationEnabled(context)) "Wi-Fi चालू (GPS बंद होने से नाम छिपा)" else "Wi-Fi से जुड़ा है"
                       }
                       @Suppress("DEPRECATION")
@@ -1173,7 +1169,6 @@ jobs:
                   if (allText.isEmpty()) collectText(rootInActiveWindow, allText, 45)
                   val screenDump = allText.toString()
 
-                  // 1. Block Quick Settings / Control Center Shade so Location/Wi-Fi cannot be toggled off
                   if (setupDone && blockQuickShade && visiblePkgs.contains("com.android.systemui")) {
                       if (containsAny(screenDump, listOf("Location", "Wi-Fi", "Internet", "Mobile data", "Airplane", "Control center", "Edit tiles", "लोकेशन", "वाई-फ़ाई"))) {
                           performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1185,12 +1180,10 @@ jobs:
                   for (pkg in visiblePkgs) {
                       if (UsageHelper.isSystemOrLauncherPkg(this, pkg) || pkg == "com.android.systemui") continue
 
-                      // 2. Block Uninstall / Package Installer
                       if (pkg.contains("packageinstaller", ignoreCase = true)) {
                           triggerLock(now, "अभिभावक PIN के बिना कोई ऐप अनइंस्टॉल नहीं किया जा सकता।"); return
                       }
 
-                      // 3. Protect Settings & Redmi Security (only once setup is complete)
                       if (pkg == "com.android.settings" || pkg == "com.miui.securitycenter") {
                           if (!setupDone) continue
                           if (now < prefs.getLong("gps_enable_grace_until", 0L)) continue
@@ -1206,7 +1199,6 @@ jobs:
                           continue
                       }
 
-                      // 4. Play Store Pre-Install Block for Instagram / Facebook + Title Monitor
                       if (pkg == "com.android.vending") {
                           val seen = extractPlayStoreTitle(rootInActiveWindow)
                           if (seen.isNotEmpty()) {
@@ -1217,14 +1209,12 @@ jobs:
                           }
                       }
 
-                      // 5. Browser URL Guard for Instagram / Facebook Web Chat
                       if (blockSocial && isBrowserPkg(pkg)) {
                           if (containsAny(screenDump, listOf("instagram.com", "facebook.com", "fb.com", "messenger.com"))) {
                               triggerLock(now, "अभिभावक द्वारा ब्राउज़र में Instagram और Facebook चलाना बंद किया गया है।"); return
                           }
                       }
 
-                      // 6. Master Lock / Social App Lock / Custom Blocked Apps
                       if (isAllAppsLocked) {
                           triggerLock(now, "अभिभावक द्वारा सभी ऐप्स लॉक किए गए हैं।"); return
                       }
@@ -1800,7 +1790,6 @@ jobs:
                           )
                       }
 
-                      // Draw Safe Zone 500m circle
                       if (safeLat != 0.0 || safeLng != 0.0) {
                           val szCenter = toCanvasOffset(safeLat, safeLng)
                           val metersPerPx = (156543.03392 * cos(Math.toRadians(safeLat)) / n) * (256.0 / tilePx)
@@ -1809,7 +1798,6 @@ jobs:
                           drawCircle(Color(0xFF1E88E5), radius = radiusPx, center = szCenter, style = Stroke(width = 3f))
                       }
 
-                      // Draw route polyline
                       if (route.size >= 2) {
                           val path = Path()
                           var started = false
@@ -1823,7 +1811,6 @@ jobs:
                           if (started) drawPath(path, Color(0xFF1565C0), style = Stroke(width = 5f))
                       }
 
-                      // Live Child Pin
                       val pin = Offset(size.width / 2f, size.height / 2f)
                       drawCircle(Color(0x44D32F2F), radius = 28f, center = pin)
                       drawCircle(Color(0xFFD32F2F), radius = 12f, center = pin)
@@ -1882,6 +1869,7 @@ jobs:
               var hasLoc by remember { mutableStateOf(UsageHelper.hasLocationPerm(context)) }
               var hasMic by remember { mutableStateOf(UsageHelper.hasMicPerm(context)) }
               var autoWizard by remember { mutableStateOf(prefs.getBoolean("auto_wizard_pending", false)) }
+              var wizardStep by remember { mutableStateOf(0) }
               var showAdminSetupUnlocked by remember { mutableStateOf(false) }
               var childWifi by remember { mutableStateOf("जांच हो रही है...") }
               var childGpsOn by remember { mutableStateOf(UsageHelper.isLocationEnabled(context)) }
@@ -1897,6 +1885,7 @@ jobs:
                   hasLoc = UsageHelper.hasLocationPerm(context)
                   hasMic = UsageHelper.hasMicPerm(context)
                   if (autoWizard) {
+                      wizardStep = 1
                       when {
                           !hasBattery -> UsageHelper.openBatteryOptimizationSettings(context)
                           !hasOverlay -> UsageHelper.openOverlaySettings(context)
@@ -1936,19 +1925,28 @@ jobs:
                   childGpsOn = UsageHelper.isLocationEnabled(context)
 
                   if (autoWizard) {
-                      when {
-                          !hasLoc || !hasMic -> {
-                              val reqs = arrayListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.RECORD_AUDIO)
-                              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) reqs.add(Manifest.permission.POST_NOTIFICATIONS)
-                              multiPermLauncher.launch(reqs.toTypedArray())
-                          }
-                          !hasBattery -> UsageHelper.openBatteryOptimizationSettings(context)
-                          !hasOverlay -> UsageHelper.openOverlaySettings(context)
-                          !hasAdmin -> UsageHelper.openDeviceAdminSettings(context)
-                          !hasAccess -> UsageHelper.openAccessibilitySettings(context)
-                          else -> {
-                              autoWizard = false
-                              prefs.edit().putBoolean("auto_wizard_pending", false).apply()
+                      if (wizardStep == 0 && (!hasLoc || !hasMic)) {
+                          wizardStep = 1
+                          val reqs = arrayListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.RECORD_AUDIO)
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) reqs.add(Manifest.permission.POST_NOTIFICATIONS)
+                          multiPermLauncher.launch(reqs.toTypedArray())
+                      } else if (1 >= wizardStep && !hasBattery) {
+                          wizardStep = 2
+                          UsageHelper.openBatteryOptimizationSettings(context)
+                      } else if (2 >= wizardStep && !hasOverlay) {
+                          wizardStep = 3
+                          UsageHelper.openOverlaySettings(context)
+                      } else if (3 >= wizardStep && !hasAdmin) {
+                          wizardStep = 4
+                          UsageHelper.openDeviceAdminSettings(context)
+                      } else if (4 >= wizardStep && !hasAccess) {
+                          wizardStep = 5
+                          UsageHelper.openAccessibilitySettings(context)
+                      } else {
+                          autoWizard = false
+                          wizardStep = 0
+                          prefs.edit().putBoolean("auto_wizard_pending", false).apply()
+                          if (UsageHelper.hasAllCorePerms(context)) {
                               statusMsg = "सभी परमिशन और एडमिन सुरक्षा चालू हो गई है!"
                           }
                       }
@@ -2579,7 +2577,7 @@ jobs:
                                                           "lastUpdated" to System.currentTimeMillis()
                                                       )
                                                   ).await()
-                                                  isPaired = true; autoWizard = true
+                                                  isPaired = true; autoWizard = true; wizardStep = 0
                                                   prefs.edit().putBoolean("is_child_paired", true).putBoolean("auto_wizard_pending", true).apply()
                                                   inputCode = ""
                                                   UsageHelper.startMonitorServiceSafely(context); syncChild(uid)
@@ -2588,7 +2586,6 @@ jobs:
                                       }
                                   ) { Text("डिवाइस लिंक करें") }
                               } else {
-                                  // NOTE: "← मोड बदलें" button is permanently removed once paired!
                                   val setupNeeded = !hasLoc || !hasMic || !hasBattery || !hasOverlay || !hasAdmin || !hasAccess || showAdminSetupUnlocked
 
                                   if (setupNeeded) {
@@ -2598,7 +2595,7 @@ jobs:
                                               Text("नीचे दी गई परमिशन और एडमिन सुरक्षा चालू होते ही यह स्क्रीन अपने-आप PIN ताले में छिप जाएगी।", style = MaterialTheme.typography.bodySmall)
 
                                               Button(
-                                                  onClick = { autoWizard = true; prefs.edit().putBoolean("auto_wizard_pending", true).apply(); refreshPerms() },
+                                                  onClick = { autoWizard = true; wizardStep = 0; prefs.edit().putBoolean("auto_wizard_pending", true).apply(); refreshPerms() },
                                                   modifier = Modifier.fillMaxWidth()
                                               ) { Text("⚡ एक साथ सारा सेटअप शुरू करें (Auto-Setup)") }
 
