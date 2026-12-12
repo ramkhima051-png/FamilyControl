@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,6 +15,26 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Ensure Permanent Signing Keystore
+        run: |
+          if [ ! -f "family.keystore" ]; then
+            keytool -genkeypair -v -keystore family.keystore -alias familykey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass family1234 -keypass family1234 \
+              -dname "CN=FamilyControl, OU=App, O=Family, L=India, S=RJ, C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add family.keystore
+            git commit -m "Save permanent signing keystore [skip ci]" || true
+            git push || true
+          fi
 
       - name: Generate Kotlin Android Project
         run: |
@@ -65,8 +88,16 @@ jobs:
                   applicationId = "com.example.parentalcontrol"
                   minSdk = 23
                   targetSdk = 35
-                  versionCode = 9
-                  versionName = "9.0"
+                  versionCode = 11
+                  versionName = "11.0"
+              }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("../family.keystore")
+                      storePassword = "family1234"
+                      keyAlias = "familykey"
+                      keyPassword = "family1234"
+                  }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -206,6 +237,7 @@ jobs:
                           <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                           <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                           <action android:name="android.intent.action.USER_PRESENT" />
+                          <action android:name="android.intent.action.SCREEN_ON" />
                           <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
                           <action android:name="android.net.conn.CONNECTIVITY_CHANGE" />
                           <action android:name="android.net.wifi.STATE_CHANGE" />
@@ -325,6 +357,23 @@ jobs:
                   return (String[][]) out.toArray(new String[0][0]);
               }
 
+              public static String[][] searchHistory(Object obj) {
+                  ArrayList out = new ArrayList();
+                  if (obj instanceof List) {
+                      for (Object item : (List) obj) {
+                          if (item instanceof Map) {
+                              Map m = (Map) item;
+                              out.add(new String[]{
+                                  str(m.get("app")),
+                                  str(m.get("query")),
+                                  str(m.get("time"))
+                              });
+                          }
+                      }
+                  }
+                  return (String[][]) out.toArray(new String[0][0]);
+              }
+
               private static String str(Object o) {
                   return o instanceof String ? (String) o : "";
               }
@@ -335,6 +384,7 @@ jobs:
           package com.example.parentalcontrol
 
           import android.Manifest
+          import android.app.ActivityManager
           import android.app.AlarmManager
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -368,6 +418,7 @@ jobs:
           import androidx.core.content.ContextCompat
           import com.google.firebase.FirebaseApp
           import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.FieldValue
           import com.google.firebase.firestore.FirebaseFirestore
           import java.text.SimpleDateFormat
           import java.util.Date
@@ -429,49 +480,22 @@ jobs:
                   val pending = goAsync()
                   Thread {
                       try {
-                          val nameCache = context.getSharedPreferences("family_pkg_cache", Context.MODE_PRIVATE)
                           val pm = context.packageManager
                           val timeStr = UsageHelper.nowFormatted()
+                          val knownPrefs = context.getSharedPreferences("family_known_pkgs", Context.MODE_PRIVATE)
 
                           if (action == Intent.ACTION_PACKAGE_ADDED || action == Intent.ACTION_PACKAGE_REPLACED) {
-                              val appLabel = try {
-                                  val info = pm.getApplicationInfo(pkg, 0)
-                                  pm.getApplicationLabel(info).toString().ifBlank { pkg.substringAfterLast('.') }
-                              } catch (_: Exception) { pkg.substringAfterLast('.') }
-
-                              nameCache.edit().putString(pkg, appLabel).apply()
-
-                              val installer = try {
-                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                      pm.getInstallSourceInfo(pkg).installingPackageName ?: ""
-                                  } else {
-                                      @Suppress("DEPRECATION")
-                                      pm.getInstallerPackageName(pkg) ?: ""
-                                  }
-                              } catch (_: Exception) { "" }
-
-                              val sourceLabel = when {
-                                  installer == "com.android.vending" -> "Google Play Store"
-                                  installer.contains("xiaomi") || installer.contains("miui") -> "Xiaomi GetApps"
-                                  installer.isEmpty() -> "बाहरी APK / सिस्टम"
-                                  else -> installer.substringAfterLast('.')
-                              }
-
+                              val appLabel = UsageHelper.getAppLabelSafe(pm, pkg)
+                              knownPrefs.edit().putString(pkg, appLabel).apply()
+                              val sourceLabel = UsageHelper.getInstallerLabelSafe(pm, pkg)
                               val permSummary = UsageHelper.inspectAppPermissions(pm, pkg)
                               val eventType = if (isReplacing || action == Intent.ACTION_PACKAGE_REPLACED) "अपडेट हुआ" else "डाउनलोड/इंस्टॉल"
 
-                              UsageHelper.queueAppEvent(context, eventType, appLabel, pkg, sourceLabel, permSummary, timeStr)
-                              if (!isReplacing && action == Intent.ACTION_PACKAGE_ADDED) {
-                                  prefs.edit()
-                                      .putString("latest_install_alert", "नया ऐप ($sourceLabel): $appLabel | परमिशन: $permSummary ($timeStr)")
-                                      .putString("latest_install_pkg", pkg)
-                                      .putString("latest_install_name", appLabel)
-                                      .putLong("latest_install_at", System.currentTimeMillis())
-                                      .apply()
-                              }
+                              UsageHelper.recordAppEventDedup(context, eventType, appLabel, pkg, sourceLabel, permSummary, timeStr, !isReplacing && action == Intent.ACTION_PACKAGE_ADDED)
                           } else if (action == Intent.ACTION_PACKAGE_REMOVED) {
-                              val oldLabel = nameCache.getString(pkg, pkg.substringAfterLast('.')) ?: pkg.substringAfterLast('.')
-                              UsageHelper.queueAppEvent(context, "उड़ाया गया (Uninstalled)", oldLabel, pkg, "डिवाइस से हटाया", "-", timeStr)
+                              val oldLabel = knownPrefs.getString(pkg, pkg.substringAfterLast('.')) ?: pkg.substringAfterLast('.')
+                              knownPrefs.edit().remove(pkg).apply()
+                              UsageHelper.recordAppEventDedup(context, "उड़ाया गया (Uninstalled)", oldLabel, pkg, "डिवाइस से हटाया", "-", timeStr, false)
                           }
 
                           UsageHelper.startMonitorServiceSafely(context)
@@ -498,11 +522,18 @@ jobs:
                   return SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.getDefault()).format(Date())
               }
 
+              fun isLowRamDevice(context: Context): Boolean {
+                  return try {
+                      (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).isLowRamDevice
+                  } catch (_: Exception) { false }
+              }
+
               fun hasAllCorePerms(context: Context): Boolean {
+                  val overlayOk = hasOverlayPermission(context) || isLowRamDevice(context)
                   return hasLocationPerm(context) &&
                       hasMicPerm(context) &&
                       isBatteryOptimizationIgnored(context) &&
-                      hasOverlayPermission(context) &&
+                      overlayOk &&
                       isAccessibilityEnabled(context) &&
                       isDeviceAdminActive(context)
               }
@@ -531,6 +562,31 @@ jobs:
                       pkg.contains("launcher", ignoreCase = true)
               }
 
+              fun getAppLabelSafe(pm: PackageManager, pkg: String): String {
+                  return try {
+                      val info = pm.getApplicationInfo(pkg, 0)
+                      pm.getApplicationLabel(info).toString().ifBlank { pkg.substringAfterLast('.') }
+                  } catch (_: Exception) { pkg.substringAfterLast('.') }
+              }
+
+              fun getInstallerLabelSafe(pm: PackageManager, pkg: String): String {
+                  val installer = try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                          pm.getInstallSourceInfo(pkg).installingPackageName ?: ""
+                      } else {
+                          @Suppress("DEPRECATION")
+                          pm.getInstallerPackageName(pkg) ?: ""
+                      }
+                  } catch (_: Exception) { "" }
+
+                  return when {
+                      installer == "com.android.vending" -> "Google Play Store"
+                      installer.contains("xiaomi") || installer.contains("miui") -> "Xiaomi GetApps"
+                      installer.isEmpty() -> "बाहरी APK / सिस्टम"
+                      else -> installer.substringAfterLast('.')
+                  }
+              }
+
               fun inspectAppPermissions(pm: PackageManager, pkg: String): String {
                   return try {
                       val pInfo = pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS)
@@ -551,12 +607,101 @@ jobs:
                   } catch (_: Exception) { "सामान्य" }
               }
 
-              fun queueAppEvent(context: Context, action: String, appName: String, pkg: String, source: String, perms: String, time: String) {
+              fun recordAppEventDedup(
+                  context: Context,
+                  action: String,
+                  appName: String,
+                  pkg: String,
+                  source: String,
+                  perms: String,
+                  time: String,
+                  setLatestAlert: Boolean
+              ) {
                   val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  val dedupKey = "dedup_${action}_$pkg"
+                  val now = System.currentTimeMillis()
+                  if (now - prefs.getLong(dedupKey, 0L) < 90_000L) return
+                  prefs.edit().putLong(dedupKey, now).apply()
+
                   val old = prefs.getString("offline_app_events", "") ?: ""
-                  val cleanRow = listOf(action, appName, pkg, source, perms, time).joinToString("||") { it.replace("||", " ").replace("\n", " ") }
+                  val cleanRow = listOf(action, appName, pkg, source, perms, time).joinToString("||") {
+                      it.replace("||", " ").replace("\n", " ")
+                  }
                   val combined = (listOf(cleanRow) + old.split("\n").filter { it.isNotBlank() }).take(50).joinToString("\n")
-                  prefs.edit().putString("offline_app_events", combined).apply()
+                  val ed = prefs.edit().putString("offline_app_events", combined)
+                  if (setLatestAlert) {
+                      ed.putString("latest_install_alert", "नया ऐप ($source): $appName | परमिशन: $perms ($time)")
+                          .putString("latest_install_pkg", pkg)
+                          .putString("latest_install_name", appName)
+                          .putLong("latest_install_at", now)
+                  }
+                  ed.apply()
+              }
+
+              // Live Package Scanner: catches installs/uninstalls even when MIUI/Android Go blocks system broadcasts
+              fun scanPackageChanges(context: Context) {
+                  try {
+                      val pm = context.packageManager
+                      val knownPrefs = context.getSharedPreferences("family_known_pkgs", Context.MODE_PRIVATE)
+                      val currentMap = hashMapOf("" to "").apply { clear() }
+
+                      for (info in pm.getInstalledApplications(PackageManager.MATCH_ALL)) {
+                          val pkg = info.packageName
+                          if (pkg.isEmpty() || isSystemOrLauncherPkg(context, pkg) ||
+                              pkg == "com.android.settings" || pkg == "com.miui.securitycenter"
+                          ) continue
+                          if (pm.getLaunchIntentForPackage(pkg) == null) continue
+                          currentMap[pkg] = getAppLabelSafe(pm, pkg)
+                      }
+
+                      val oldAll = knownPrefs.all
+                      if (oldAll.isEmpty()) {
+                          val ed = knownPrefs.edit()
+                          for ((k, v) in currentMap) ed.putString(k, v)
+                          ed.apply()
+                          return
+                      }
+
+                      val timeStr = nowFormatted()
+                      var changed = false
+
+                      for ((pkg, label) in currentMap) {
+                          if (!oldAll.containsKey(pkg)) {
+                              changed = true
+                              val src = getInstallerLabelSafe(pm, pkg)
+                              val perms = inspectAppPermissions(pm, pkg)
+                              recordAppEventDedup(context, "डाउनलोड/इंस्टॉल", label, pkg, src, perms, timeStr, true)
+                          }
+                      }
+
+                      for ((oldPkg, oldVal) in oldAll) {
+                          if (!currentMap.containsKey(oldPkg)) {
+                              changed = true
+                              val oldLabel = (oldVal as? String)?.ifBlank { oldPkg.substringAfterLast('.') } ?: oldPkg.substringAfterLast('.')
+                              recordAppEventDedup(context, "उड़ाया गया (Uninstalled)", oldLabel, oldPkg, "डिवाइस से हटाया", "-", timeStr, false)
+                          }
+                      }
+
+                      if (changed) {
+                          val ed = knownPrefs.edit().clear()
+                          for ((k, v) in currentMap) ed.putString(k, v)
+                          ed.apply()
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              fun queueSearchEvent(context: Context, appLabel: String, query: String, time: String) {
+                  val cleanQ = query.trim().replace("||", " ").replace("\n", " ")
+                  if (cleanQ.length < 2) return
+                  val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  val lastQ = prefs.getString("last_search_q", "") ?: ""
+                  if (cleanQ.equals(lastQ, ignoreCase = true)) return
+                  prefs.edit().putString("last_search_q", cleanQ).apply()
+
+                  val old = prefs.getString("offline_search_events", "") ?: ""
+                  val row = listOf(appLabel.replace("||", " "), cleanQ, time).joinToString("||")
+                  val combined = (listOf(row) + old.split("\n").filter { it.isNotBlank() }).take(30).joinToString("\n")
+                  prefs.edit().putString("offline_search_events", combined).apply()
               }
 
               fun queueLocationPoint(context: Context, lat: Double, lng: Double, addr: String, time: String) {
@@ -584,6 +729,20 @@ jobs:
                   val row = listOf(ssid.replace("||", " "), addr.replace("||", " "), time, latStr, lngStr).joinToString("||")
                   val combined = (listOf(row) + old.split("\n").filter { it.isNotBlank() }).take(30).joinToString("\n")
                   prefs.edit().putString("offline_wifi_points", combined).apply()
+              }
+
+              fun clearAllLocalHistory(context: Context) {
+                  val prefs = context.getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
+                  prefs.edit()
+                      .remove("offline_app_events")
+                      .remove("offline_loc_points")
+                      .remove("offline_wifi_points")
+                      .remove("offline_search_events")
+                      .remove("latest_install_alert")
+                      .remove("latest_install_pkg")
+                      .remove("latest_install_name")
+                      .remove("latest_install_at")
+                      .apply()
               }
 
               fun isLocationEnabled(context: Context): Boolean {
@@ -679,6 +838,16 @@ jobs:
                           )
                       }
 
+                      val searchRows = (prefs.getString("offline_search_events", "") ?: "").split("\n").filter { it.isNotBlank() }
+                      val searchList = searchRows.map { r ->
+                          val p = r.split("||")
+                          hashMapOf(
+                              "app" to (p.getOrNull(0) ?: ""),
+                              "query" to (p.getOrNull(1) ?: ""),
+                              "time" to (p.getOrNull(2) ?: "")
+                          )
+                      }
+
                       val locRows = (prefs.getString("offline_loc_points", "") ?: "").split("\n").filter { it.isNotBlank() }
                       val locList = locRows.map { r ->
                           val p = r.split("||")
@@ -702,8 +871,12 @@ jobs:
                           )
                       }
 
-                      val updates = hashMapOf("lastUpdated" to (System.currentTimeMillis() as Any))
+                      val updates = hashMapOf<String, Any>(
+                          "lastUpdated" to System.currentTimeMillis(),
+                          "serverUpdatedAt" to FieldValue.serverTimestamp()
+                      )
                       if (appList.isNotEmpty()) updates["appHistory"] = appList
+                      if (searchList.isNotEmpty()) updates["searchHistory"] = searchList
                       if (locList.isNotEmpty()) updates["locationHistory"] = locList
                       if (wifiList.isNotEmpty()) updates["wifiHistory"] = wifiList
                       val alertTxt = prefs.getString("latest_install_alert", "") ?: ""
@@ -874,7 +1047,7 @@ jobs:
 
               fun getInstalledUserApps(context: Context) = run {
                   val pm = context.packageManager
-                  val nameCache = context.getSharedPreferences("family_pkg_cache", Context.MODE_PRIVATE).edit()
+                  val knownEd = context.getSharedPreferences("family_known_pkgs", Context.MODE_PRIVATE).edit()
                   val seen = hashSetOf("").apply { clear() }
                   val result = arrayListOf(mapOf("name" to "", "pkg" to "", "perms" to "")).apply { clear() }
                   for (info in pm.getInstalledApplications(PackageManager.MATCH_ALL)) {
@@ -882,13 +1055,13 @@ jobs:
                       if (pkg.isEmpty() || isSystemOrLauncherPkg(context, pkg) ||
                           pkg == "com.android.settings" || pkg == "com.miui.securitycenter" || !seen.add(pkg)
                       ) continue
-                      val label = try { pm.getApplicationLabel(info).toString().ifBlank { pkg.substringAfterLast('.') } } catch (_: Exception) { pkg.substringAfterLast('.') }
-                      nameCache.putString(pkg, label)
                       if (pm.getLaunchIntentForPackage(pkg) == null) continue
+                      val label = getAppLabelSafe(pm, pkg)
+                      knownEd.putString(pkg, label)
                       val perms = inspectAppPermissions(pm, pkg)
                       result.add(mapOf("name" to label, "pkg" to pkg, "perms" to perms))
                   }
-                  nameCache.apply()
+                  knownEd.apply()
                   result.sortedBy { it["name"]?.lowercase() ?: "" }
               }
           }
@@ -1118,6 +1291,8 @@ jobs:
               private var lastLockTime = 0L
               private var lastCheckTime = 0L
               private var lastPingTime = 0L
+              private var pendingSearchRunnable: Runnable? = null
+              private val mainHandler = Handler(Looper.getMainLooper())
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
@@ -1133,7 +1308,7 @@ jobs:
                   ) return
 
                   val now = System.currentTimeMillis()
-                  if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && 350L > (now - lastCheckTime)) return
+                  if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && 220L > (now - lastCheckTime)) return
                   lastCheckTime = now
 
                   val prefs = getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE)
@@ -1157,6 +1332,7 @@ jobs:
 
                   val visiblePkgs = hashSetOf("").apply { clear() }
                   event.packageName?.toString()?.takeIf { it.isNotEmpty() }?.let { visiblePkgs.add(it) }
+                  rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotEmpty() }?.let { visiblePkgs.add(it) }
                   val allText = StringBuilder()
 
                   try {
@@ -1169,6 +1345,7 @@ jobs:
                   if (allText.isEmpty()) collectText(rootInActiveWindow, allText, 45)
                   val screenDump = allText.toString()
 
+                  // 1. Block Quick Settings / Control Center Shade
                   if (setupDone && blockQuickShade && visiblePkgs.contains("com.android.systemui")) {
                       if (containsAny(screenDump, listOf("Location", "Wi-Fi", "Internet", "Mobile data", "Airplane", "Control center", "Edit tiles", "लोकेशन", "वाई-फ़ाई"))) {
                           performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1177,13 +1354,22 @@ jobs:
                       }
                   }
 
+                  // 2. Block Google Password Manager / Autofill popup for Facebook & Instagram
+                  if (blockSocial && visiblePkgs.contains("com.google.android.gms")) {
+                      if (containsAny(screenDump, listOf("Facebook", "Instagram", "Messenger", "Threads"))) {
+                          triggerLock(now, "अभिभावक द्वारा Instagram और Facebook बंद किए गए हैं।"); return
+                      }
+                  }
+
                   for (pkg in visiblePkgs) {
                       if (UsageHelper.isSystemOrLauncherPkg(this, pkg) || pkg == "com.android.systemui") continue
 
+                      // 3. Block Uninstall / Package Installer
                       if (pkg.contains("packageinstaller", ignoreCase = true)) {
                           triggerLock(now, "अभिभावक PIN के बिना कोई ऐप अनइंस्टॉल नहीं किया जा सकता।"); return
                       }
 
+                      // 4. Protect Settings & Redmi Security
                       if (pkg == "com.android.settings" || pkg == "com.miui.securitycenter") {
                           if (!setupDone) continue
                           if (now < prefs.getLong("gps_enable_grace_until", 0L)) continue
@@ -1199,6 +1385,7 @@ jobs:
                           continue
                       }
 
+                      // 5. Play Store Pre-Install Block & Real Title Monitor
                       if (pkg == "com.android.vending") {
                           val seen = extractPlayStoreTitle(rootInActiveWindow)
                           if (seen.isNotEmpty()) {
@@ -1209,16 +1396,35 @@ jobs:
                           }
                       }
 
-                      if (blockSocial && isBrowserPkg(pkg)) {
-                          if (containsAny(screenDump, listOf("instagram.com", "facebook.com", "fb.com", "messenger.com"))) {
+                      // 6. YouTube & Browser Search History + Social Web URL Block
+                      val isYoutube = pkg == "com.google.android.youtube"
+                      val isBrowser = isBrowserPkg(pkg)
+                      if (isYoutube || isBrowser) {
+                          if (blockSocial && containsAny(screenDump, listOf("instagram.com", "facebook.com", "fb.com", "messenger.com", "threads.net"))) {
                               triggerLock(now, "अभिभावक द्वारा ब्राउज़र में Instagram और Facebook चलाना बंद किया गया है।"); return
+                          }
+                          val typed = extractSearchEditText(rootInActiveWindow)
+                          if (typed.length in 2..75 &&
+                              !typed.startsWith("http", true) &&
+                              !typed.equals("Search YouTube", true) &&
+                              !typed.equals("Search or type web address", true) &&
+                              !typed.equals("Search or type URL", true)
+                          ) {
+                              val label = if (isYoutube) "YouTube" else "Chrome/Browser"
+                              pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+                              val r = Runnable {
+                                  UsageHelper.queueSearchEvent(applicationContext, label, typed, UsageHelper.nowFormatted())
+                              }
+                              pendingSearchRunnable = r
+                              mainHandler.postDelayed(r, 1500L)
                           }
                       }
 
+                      // 7. Social Apps & Custom Blocked Apps
                       if (isAllAppsLocked) {
                           triggerLock(now, "अभिभावक द्वारा सभी ऐप्स लॉक किए गए हैं।"); return
                       }
-                      if (blockSocial && UsageHelper.SOCIAL_PACKAGES.contains(pkg)) {
+                      if (blockSocial && (UsageHelper.SOCIAL_PACKAGES.contains(pkg) || pkg.startsWith("com.facebook.", true) || pkg.startsWith("com.instagram.", true))) {
                           triggerLock(now, "अभिभावक द्वारा Instagram और Facebook बंद किए गए हैं।"); return
                       }
                       if (blockedPackages.contains(pkg)) {
@@ -1258,21 +1464,39 @@ jobs:
                   }
               }
 
+              private fun extractSearchEditText(root: AccessibilityNodeInfo?): String {
+                  if (root == null) return ""
+                  val q = SafeCast.newQueue()
+                  q.add(root)
+                  var count = 0
+                  while (!q.isEmpty() && 35 > count) {
+                      val n = q.removeFirst() as? AccessibilityNodeInfo ?: continue
+                      count++
+                      val cName = n.className?.toString() ?: ""
+                      if (cName.contains("EditText", ignoreCase = true)) {
+                          val txt = n.text?.toString()?.trim() ?: ""
+                          if (txt.isNotEmpty()) return txt
+                      }
+                      for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+                  }
+                  return ""
+              }
+
               private fun extractPlayStoreTitle(root: AccessibilityNodeInfo?): String {
                   if (root == null) return ""
                   val q = SafeCast.newQueue()
                   q.add(root)
                   var count = 0
+                  val skip = setOf(
+                      "install", "open", "uninstall", "update", "play", "search", "for you", "top charts",
+                      "apps", "games", "kids", "books", "categories", "phone", "tablet", "tv", "watch", "chromebook"
+                  )
                   val titles = arrayListOf("").apply { clear() }
-                  while (!q.isEmpty() && 35 > count) {
+                  while (!q.isEmpty() && 40 > count) {
                       val n = q.removeFirst() as? AccessibilityNodeInfo ?: continue
                       count++
                       val txt = n.text?.toString()?.trim() ?: ""
-                      if (txt.length in 3..35 &&
-                          !txt.equals("Install", true) && !txt.equals("Open", true) &&
-                          !txt.equals("Search", true) && !txt.equals("For you", true) &&
-                          !txt.equals("Top charts", true) && !txt.equals("Apps", true) && !txt.equals("Games", true)
-                      ) {
+                      if (txt.length in 3..38 && !skip.contains(txt.lowercase())) {
                           titles.add(txt)
                           if (titles.size >= 2) break
                       }
@@ -1284,7 +1508,7 @@ jobs:
               @Suppress("DEPRECATION")
               private fun showOverlay() {
                   if (!Settings.canDrawOverlays(this)) return
-                  Handler(Looper.getMainLooper()).post {
+                  mainHandler.post {
                       try {
                           val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                           val view = LinearLayout(this).apply {
@@ -1309,7 +1533,7 @@ jobs:
                               PixelFormat.TRANSLUCENT
                           )
                           wm.addView(view, lp)
-                          Handler(Looper.getMainLooper()).postDelayed({
+                          mainHandler.postDelayed({
                               try { wm.removeViewImmediate(view) } catch (_: Exception) {}
                           }, 800L)
                       } catch (_: Exception) {}
@@ -1318,7 +1542,15 @@ jobs:
 
               private fun triggerLock(now: Long, reason: String) {
                   showOverlay()
+                  performGlobalAction(GLOBAL_ACTION_BACK)
                   performGlobalAction(GLOBAL_ACTION_HOME)
+                  mainHandler.postDelayed({
+                      performGlobalAction(GLOBAL_ACTION_BACK)
+                      performGlobalAction(GLOBAL_ACTION_HOME)
+                  }, 220L)
+                  mainHandler.postDelayed({
+                      performGlobalAction(GLOBAL_ACTION_HOME)
+                  }, 500L)
                   if (now - lastLockTime > 850L) {
                       lastLockTime = now
                       try {
@@ -1342,8 +1574,10 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
+          import android.content.IntentFilter
           import android.content.pm.ServiceInfo
           import android.location.Location
           import android.location.LocationListener
@@ -1358,6 +1592,7 @@ jobs:
           import androidx.core.app.ServiceCompat
           import com.google.firebase.FirebaseApp
           import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.FieldValue
           import com.google.firebase.firestore.FirebaseFirestore
           import com.google.firebase.firestore.ListenerRegistration
           import com.google.firebase.firestore.Query
@@ -1372,6 +1607,8 @@ jobs:
               private var job: Job? = null
               private var locListener: LocationListener? = null
               private var isRecordingAudio = false
+              private var dynPkgReceiver: PackageChangeReceiver? = null
+              private var screenReceiver: BroadcastReceiver? = null
 
               override fun onCreate() {
                   super.onCreate()
@@ -1380,8 +1617,43 @@ jobs:
                       val ch = NotificationChannel("family_control_monitor", "Family Control 24x7 सुरक्षा", NotificationManager.IMPORTANCE_LOW)
                       (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
                   }
+                  registerDynamicReceivers()
                   startFg()
                   ensureLocationUpdates()
+              }
+
+              private fun registerDynamicReceivers() {
+                  try {
+                      if (dynPkgReceiver == null) {
+                          val r = PackageChangeReceiver()
+                          val f = IntentFilter().apply {
+                              addAction(Intent.ACTION_PACKAGE_ADDED)
+                              addAction(Intent.ACTION_PACKAGE_REMOVED)
+                              addAction(Intent.ACTION_PACKAGE_REPLACED)
+                              addDataScheme("package")
+                          }
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              registerReceiver(r, f, Context.RECEIVER_EXPORTED)
+                          } else {
+                              registerReceiver(r, f)
+                          }
+                          dynPkgReceiver = r
+                      }
+                      if (screenReceiver == null) {
+                          val sr = object : BroadcastReceiver() {
+                              override fun onReceive(c: Context, i: Intent?) {
+                                  UsageHelper.enforceGpsIfNeeded(c)
+                                  scope.launch { UsageHelper.scanPackageChanges(c) }
+                              }
+                          }
+                          val sf = IntentFilter().apply {
+                              addAction(Intent.ACTION_SCREEN_ON)
+                              addAction(Intent.ACTION_USER_PRESENT)
+                          }
+                          registerReceiver(sr, sf)
+                          screenReceiver = sr
+                      }
+                  } catch (_: Exception) {}
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1492,6 +1764,20 @@ jobs:
                                   prefs.edit().putLong("last_ring_at", ringAt).apply()
                                   UsageHelper.ringAlarmLoudly(this@MonitorForegroundService)
                               }
+
+                              val clearAt = doc.getLong("clearHistoryAt") ?: 0L
+                              val lastClear = prefs.getLong("last_clear_at", 0L)
+                              if (clearAt > lastClear) {
+                                  prefs.edit().putLong("last_clear_at", clearAt).apply()
+                                  UsageHelper.clearAllLocalHistory(this@MonitorForegroundService)
+                              }
+
+                              val forceAt = doc.getLong("forceSyncAt") ?: 0L
+                              val lastForce = prefs.getLong("last_force_at", 0L)
+                              if (forceAt > lastForce) {
+                                  prefs.edit().putLong("last_force_at", forceAt).apply()
+                                  scope.launch { pushChildSnapshot(db, validUid, prefs, true) }
+                              }
                           }
                       }
 
@@ -1514,48 +1800,63 @@ jobs:
                       while (isActive) {
                           UsageHelper.scheduleWatchdogAlarm(this@MonitorForegroundService)
                           if (prefs.getBoolean("is_child_paired", false)) {
-                              ensureLocationUpdates()
-                              UsageHelper.enforceGpsIfNeeded(this@MonitorForegroundService)
-
-                              val (bat, chg) = UsageHelper.getBatteryStatus(this@MonitorForegroundService)
-                              val (ssid, wifiSig) = UsageHelper.getWifiDetails(this@MonitorForegroundService)
-                              val gpsOn = UsageHelper.isLocationEnabled(this@MonitorForegroundService)
-                              val loc = UsageHelper.getBestLocation(this@MonitorForegroundService)
-                              val lat = loc?.latitude ?: 0.0
-                              val lng = loc?.longitude ?: 0.0
-                              val addr = if (loc != null) UsageHelper.getAddressText(this@MonitorForegroundService, lat, lng) else "GPS लोकेशन की प्रतीक्षा"
-
-                              if (loc != null) {
-                                  UsageHelper.queueLocationPoint(this@MonitorForegroundService, lat, lng, addr, UsageHelper.nowFormatted())
-                              }
-                              UsageHelper.queueWifiEvent(this@MonitorForegroundService, ssid, addr, UsageHelper.nowFormatted(), lat, lng)
-                              UsageHelper.flushOfflineData(this@MonitorForegroundService)
-
-                              val updates = hashMapOf("lastUpdated" to (System.currentTimeMillis() as Any))
-                              updates["appVersion"] = "9.0"
-                              updates["batteryLevel"] = bat
-                              updates["isCharging"] = chg
-                              updates["wifiSsid"] = ssid
-                              updates["wifiSignal"] = wifiSig
-                              updates["gpsEnabled"] = gpsOn
-                              updates["lat"] = lat
-                              updates["lng"] = lng
-                              updates["locationAddr"] = addr
-                              updates["locationAcc"] = (loc?.accuracy ?: -1f).toInt()
-                              updates["playStoreLastSeen"] = prefs.getString("play_store_last_seen", "") ?: ""
-                              updates["permBattery"] = UsageHelper.isBatteryOptimizationIgnored(this@MonitorForegroundService)
-                              updates["permAccess"] = UsageHelper.isAccessibilityEnabled(this@MonitorForegroundService)
-                              updates["permAdmin"] = UsageHelper.isDeviceAdminActive(this@MonitorForegroundService)
-                              updates["permOverlay"] = UsageHelper.hasOverlayPermission(this@MonitorForegroundService)
-                              updates["permLocation"] = UsageHelper.hasLocationPerm(this@MonitorForegroundService)
-                              updates["permMic"] = UsageHelper.hasMicPerm(this@MonitorForegroundService)
-                              if (loop % 4 == 0) updates["installedApps"] = UsageHelper.getInstalledUserApps(this@MonitorForegroundService)
+                              pushChildSnapshot(db, validUid, prefs, loop % 3 == 0)
                               loop++
-                              try { db.collection("devices").document(validUid).update(updates).await() } catch (_: Exception) {}
                           }
                           delay(25_000L)
                       }
                   }
+              }
+
+              private suspend fun pushChildSnapshot(
+                  db: FirebaseFirestore,
+                  validUid: String,
+                  prefs: android.content.SharedPreferences,
+                  includeAppList: Boolean
+              ) {
+                  ensureLocationUpdates()
+                  UsageHelper.enforceGpsIfNeeded(this@MonitorForegroundService)
+                  UsageHelper.scanPackageChanges(this@MonitorForegroundService)
+
+                  val (bat, chg) = UsageHelper.getBatteryStatus(this@MonitorForegroundService)
+                  val (ssid, wifiSig) = UsageHelper.getWifiDetails(this@MonitorForegroundService)
+                  val gpsOn = UsageHelper.isLocationEnabled(this@MonitorForegroundService)
+                  val loc = UsageHelper.getBestLocation(this@MonitorForegroundService)
+                  val lat = loc?.latitude ?: 0.0
+                  val lng = loc?.longitude ?: 0.0
+                  val addr = if (loc != null) UsageHelper.getAddressText(this@MonitorForegroundService, lat, lng) else "GPS लोकेशन की प्रतीक्षा"
+
+                  if (loc != null) {
+                      UsageHelper.queueLocationPoint(this@MonitorForegroundService, lat, lng, addr, UsageHelper.nowFormatted())
+                  }
+                  UsageHelper.queueWifiEvent(this@MonitorForegroundService, ssid, addr, UsageHelper.nowFormatted(), lat, lng)
+                  UsageHelper.flushOfflineData(this@MonitorForegroundService)
+
+                  val updates = hashMapOf<String, Any>(
+                      "lastUpdated" to System.currentTimeMillis(),
+                      "serverUpdatedAt" to FieldValue.serverTimestamp(),
+                      "appVersion" to "11.0",
+                      "batteryLevel" to bat,
+                      "isCharging" to chg,
+                      "wifiSsid" to ssid,
+                      "wifiSignal" to wifiSig,
+                      "gpsEnabled" to gpsOn,
+                      "lat" to lat,
+                      "lng" to lng,
+                      "locationAddr" to addr,
+                      "locationAcc" to (loc?.accuracy ?: -1f).toInt(),
+                      "playStoreLastSeen" to (prefs.getString("play_store_last_seen", "") ?: ""),
+                      "permBattery" to UsageHelper.isBatteryOptimizationIgnored(this@MonitorForegroundService),
+                      "permAccess" to UsageHelper.isAccessibilityEnabled(this@MonitorForegroundService),
+                      "permAdmin" to UsageHelper.isDeviceAdminActive(this@MonitorForegroundService),
+                      "permOverlay" to (UsageHelper.hasOverlayPermission(this@MonitorForegroundService) || UsageHelper.isLowRamDevice(this@MonitorForegroundService)),
+                      "permLocation" to UsageHelper.hasLocationPerm(this@MonitorForegroundService),
+                      "permMic" to UsageHelper.hasMicPerm(this@MonitorForegroundService)
+                  )
+                  if (includeAppList) {
+                      updates["installedApps"] = UsageHelper.getInstalledUserApps(this@MonitorForegroundService)
+                  }
+                  try { db.collection("devices").document(validUid).update(updates).await() } catch (_: Exception) {}
               }
 
               private suspend fun recordAndUploadAudio(db: FirebaseFirestore, uid: String, durationSec: Int) {
@@ -1603,6 +1904,8 @@ jobs:
               override fun onDestroy() {
                   listener?.remove()
                   msgListener?.remove()
+                  try { dynPkgReceiver?.let { unregisterReceiver(it) } } catch (_: Exception) {}
+                  try { screenReceiver?.let { unregisterReceiver(it) } } catch (_: Exception) {}
                   try { locListener?.let { (getSystemService(Context.LOCATION_SERVICE) as LocationManager).removeUpdates(it) } } catch (_: Exception) {}
                   scope.cancel()
                   if (getSharedPreferences("family_control_prefs", Context.MODE_PRIVATE).getBoolean("is_child_paired", false)) {
@@ -1623,6 +1926,8 @@ jobs:
           import android.content.Intent
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
+          import android.media.AudioAttributes
+          import android.media.AudioManager
           import android.media.MediaPlayer
           import android.net.Uri
           import android.os.Build
@@ -1661,6 +1966,7 @@ jobs:
           import androidx.lifecycle.compose.LocalLifecycleOwner
           import com.google.firebase.FirebaseApp
           import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.firestore.FieldValue
           import com.google.firebase.firestore.FirebaseFirestore
           import com.google.firebase.firestore.Query
           import kotlinx.coroutines.Dispatchers
@@ -1679,11 +1985,13 @@ jobs:
           data class HistoryEntry(val action: String, val appName: String, val pkg: String, val source: String, val perms: String, val time: String)
           data class WifiEntry(val ssid: String, val addr: String, val time: String, val lat: String, val lng: String)
           data class LocEntry(val lat: String, val lng: String, val addr: String, val time: String)
+          data class SearchEntry(val app: String, val query: String, val time: String)
           data class ChatEntry(val id: String, val sender: String, val text: String, val time: String)
 
           class ChildDeviceInfo(
               val id: String, val name: String, val appVersion: String,
-              val lastUpdated: Long, val batteryLevel: Int, val isCharging: Boolean,
+              val lastUpdated: Long, val serverUpdatedMillis: Long,
+              val batteryLevel: Int, val isCharging: Boolean,
               val wifiSsid: String, val wifiSignal: Int, val gpsEnabled: Boolean,
               val lat: Double, val lng: Double, val locationAddr: String, val locationAcc: Int,
               val safeZoneLat: Double, val safeZoneLng: Double,
@@ -1695,13 +2003,14 @@ jobs:
               val sosAt: Long, val sosAddr: String,
               val permBattery: Boolean, val permAccess: Boolean, val permAdmin: Boolean,
               val permOverlay: Boolean, val permLocation: Boolean, val permMic: Boolean,
-              blockedRaw: Any?, appsRaw: Any?, historyRaw: Any?, wifiRaw: Any?, locRaw: Any?
+              blockedRaw: Any?, appsRaw: Any?, historyRaw: Any?, wifiRaw: Any?, locRaw: Any?, searchRaw: Any?
           ) {
               val blockedPackages = SafeCast.stringArray(blockedRaw).toList()
               val installedApps = SafeCast.appPairs(appsRaw).map { AppItem(it[0], it[1], it[2]) }
               val appHistory = SafeCast.appHistory(historyRaw).map { HistoryEntry(it[0], it[1], it[2], it[3], it[4], it[5]) }
               val wifiHistory = SafeCast.wifiHistory(wifiRaw).map { WifiEntry(it[0], it[1], it[2], it[3], it[4]) }
               val locHistory = SafeCast.locHistory(locRaw).map { LocEntry(it[0], it[1], it[2], it[3]) }
+              val searchHistory = SafeCast.searchHistory(searchRaw).map { SearchEntry(it[0], it[1], it[2]) }
           }
 
           class MainActivity : ComponentActivity() {
@@ -1737,7 +2046,7 @@ jobs:
                               try {
                                   val url = URL("https://tile.openstreetmap.org/$zoom/$tx/$ty.png")
                                   val conn = url.openConnection() as HttpURLConnection
-                                  conn.setRequestProperty("User-Agent", "FamilyControlApp/9.0")
+                                  conn.setRequestProperty("User-Agent", "FamilyControlApp/11.0")
                                   conn.connectTimeout = 4000
                                   conn.readTimeout = 4000
                                   val bmp = BitmapFactory.decodeStream(conn.inputStream)
@@ -1840,12 +2149,14 @@ jobs:
               var codeRemSecs by remember { mutableStateOf(0L) }
               val emptyDev = remember {
                   ChildDeviceInfo(
-                      "", "", "", 0L, -1, false, "", 0, true, 0.0, 0.0, "", -1, 0.0, 0.0,
+                      "", "", "", 0L, 0L, -1, false, "", 0, true, 0.0, 0.0, "", -1, 0.0, 0.0,
                       "1234", true, false, true, true, "", "", "", 0L, "", "", "", 0L, "",
-                      false, false, false, false, false, false, null, null, null, null, null
+                      false, false, false, false, false, false, null, null, null, null, null, null
                   )
               }
               var childList by remember { mutableStateOf(listOf(emptyDev).drop(1)) }
+              var rawTsMap by remember { mutableStateOf(mapOf("" to 0L) - "") }
+              var seenHeartbeatMap by remember { mutableStateOf(mapOf("" to 0L) - "") }
               var selectedTab by remember { mutableStateOf(0) }
               var searchQuery by remember { mutableStateOf("") }
               var pinMap by remember { mutableStateOf(mapOf("" to "") - "") }
@@ -1855,7 +2166,9 @@ jobs:
               var delName by remember { mutableStateOf("") }
               var parentLockOn by remember { mutableStateOf(prefs.getBoolean("parent_app_lock", false)) }
               var parentUnlocked by remember { mutableStateOf(!prefs.getBoolean("parent_app_lock", false)) }
-              var isPlayingAudio by remember { mutableStateOf(false) }
+              var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+              var playSecs by remember { mutableStateOf(0) }
+              val isPlayingAudio = activePlayer != null
 
               // Child states
               var inputCode by remember { mutableStateOf("") }
@@ -1868,6 +2181,7 @@ jobs:
               var hasOverlay by remember { mutableStateOf(UsageHelper.hasOverlayPermission(context)) }
               var hasLoc by remember { mutableStateOf(UsageHelper.hasLocationPerm(context)) }
               var hasMic by remember { mutableStateOf(UsageHelper.hasMicPerm(context)) }
+              val isLowRam = remember { UsageHelper.isLowRamDevice(context) }
               var autoWizard by remember { mutableStateOf(prefs.getBoolean("auto_wizard_pending", false)) }
               var wizardStep by remember { mutableStateOf(0) }
               var showAdminSetupUnlocked by remember { mutableStateOf(false) }
@@ -1888,11 +2202,19 @@ jobs:
                       wizardStep = 1
                       when {
                           !hasBattery -> UsageHelper.openBatteryOptimizationSettings(context)
-                          !hasOverlay -> UsageHelper.openOverlaySettings(context)
+                          !isLowRam && !hasOverlay -> UsageHelper.openOverlaySettings(context)
                           !hasAdmin -> UsageHelper.openDeviceAdminSettings(context)
                           !hasAccess -> UsageHelper.openAccessibilitySettings(context)
                           else -> { autoWizard = false; prefs.edit().putBoolean("auto_wizard_pending", false).apply() }
                       }
+                  }
+              }
+
+              LaunchedEffect(isPlayingAudio) {
+                  playSecs = 0
+                  while (isPlayingAudio) {
+                      delay(1000L)
+                      playSecs++
                   }
               }
 
@@ -1933,7 +2255,7 @@ jobs:
                       } else if (1 >= wizardStep && !hasBattery) {
                           wizardStep = 2
                           UsageHelper.openBatteryOptimizationSettings(context)
-                      } else if (2 >= wizardStep && !hasOverlay) {
+                      } else if (2 >= wizardStep && !isLowRam && !hasOverlay) {
                           wizardStep = 3
                           UsageHelper.openOverlaySettings(context)
                       } else if (3 >= wizardStep && !hasAdmin) {
@@ -1955,6 +2277,7 @@ jobs:
 
               fun syncChild(childUid: String) {
                   refreshPerms()
+                  UsageHelper.scanPackageChanges(context)
                   UsageHelper.flushOfflineData(context)
                   val apps = UsageHelper.getInstalledUserApps(context)
                   val (bat, chg) = UsageHelper.getBatteryStatus(context)
@@ -1966,15 +2289,17 @@ jobs:
 
                   db.collection("devices").document(childUid).update(
                       mapOf(
-                          "appVersion" to "9.0",
-                          "installedApps" to apps, "lastUpdated" to System.currentTimeMillis(),
+                          "appVersion" to "11.0",
+                          "installedApps" to apps,
+                          "lastUpdated" to System.currentTimeMillis(),
+                          "serverUpdatedAt" to FieldValue.serverTimestamp(),
                           "batteryLevel" to bat, "isCharging" to chg,
                           "wifiSsid" to ssid, "wifiSignal" to sig,
                           "gpsEnabled" to childGpsOn,
                           "lat" to lat, "lng" to lng, "locationAddr" to addr,
                           "locationAcc" to (loc?.accuracy ?: -1f).toInt(),
                           "permBattery" to hasBattery, "permAccess" to hasAccess,
-                          "permAdmin" to hasAdmin, "permOverlay" to hasOverlay,
+                          "permAdmin" to hasAdmin, "permOverlay" to (hasOverlay || isLowRam),
                           "permLocation" to hasLoc, "permMic" to hasMic
                       )
                   ).addOnFailureListener { statusMsg = "ऑफलाइन मोड (Wi-Fi जुड़ते ही सिंक होगा)" }
@@ -1988,7 +2313,10 @@ jobs:
                       }
                   }
                   lifecycleOwner.lifecycle.addObserver(obs)
-                  onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+                  onDispose {
+                      lifecycleOwner.lifecycle.removeObserver(obs)
+                      try { activePlayer?.release() } catch (_: Exception) {}
+                  }
               }
 
               LaunchedEffect(Unit) {
@@ -2035,9 +2363,17 @@ jobs:
                   else if (mode == "parent") {
                       val reg = db.collection("devices").whereEqualTo("parentUid", uid).addSnapshotListener { snap, err ->
                           if (err != null) { statusMsg = "डेटा त्रुटि: ${err.localizedMessage}"; return@addSnapshotListener }
+                          val nowLocal = System.currentTimeMillis()
                           childList = snap?.documents?.map { d ->
                               val pin = d.getString("parentPin") ?: "1234"
                               prefs.edit().putString("parent_pin", pin).apply()
+
+                              val remoteTs = d.getLong("lastUpdated") ?: 0L
+                              val serverMs = d.getTimestamp("serverUpdatedAt")?.toDate()?.time ?: 0L
+                              if (remoteTs != 0L && rawTsMap[d.id] != remoteTs) {
+                                  rawTsMap = rawTsMap + (d.id to remoteTs)
+                                  seenHeartbeatMap = seenHeartbeatMap + (d.id to nowLocal)
+                              }
 
                               val installAt = d.getLong("latestInstallAt") ?: 0L
                               val installAlert = d.getString("latestInstallAlert") ?: ""
@@ -2052,22 +2388,37 @@ jobs:
                                   UsageHelper.showLocalAlertNotification(context, 4002, "🚨 SOS आपातकालीन अलर्ट!", d.getString("sosAddr") ?: "बच्चे ने SOS दबाया है!")
                               }
 
+                              val bat = (d.getLong("batteryLevel") ?: -1L).toInt()
+                              val chg = d.getBoolean("isCharging") ?: false
+                              if (bat in 1..15 && !chg && nowLocal - prefs.getLong("bat_alert_${d.id}", 0L) > 1800_000L) {
+                                  prefs.edit().putLong("bat_alert_${d.id}", nowLocal).apply()
+                                  UsageHelper.showLocalAlertNotification(context, 4004, "🔋 कम बैटरी चेतावनी!", "बच्चे के फोन की बैटरी सिर्फ़ $bat% बची है!")
+                              }
+
+                              val wifiNow = d.getString("wifiSsid") ?: ""
+                              val prevWifi = prefs.getString("known_wifi_${d.id}", "") ?: ""
+                              if (wifiNow.isNotBlank() && !wifiNow.contains("ऑफलाइन") && !wifiNow.contains("अज्ञात") && wifiNow != prevWifi) {
+                                  prefs.edit().putString("known_wifi_${d.id}", wifiNow).apply()
+                                  if (prevWifi.isNotEmpty()) {
+                                      UsageHelper.showLocalAlertNotification(context, 4005, "📶 नया Wi-Fi जुड़ा", "बच्चे का फोन '$wifiNow' Wi-Fi से जुड़ गया है।")
+                                  }
+                              }
+
                               val cLat = d.getDouble("lat") ?: 0.0
                               val cLng = d.getDouble("lng") ?: 0.0
                               val sLat = d.getDouble("safeZoneLat") ?: 0.0
                               val sLng = d.getDouble("safeZoneLng") ?: 0.0
                               if (sLat != 0.0 && cLat != 0.0) {
                                   val dist = UsageHelper.distanceMeters(cLat, cLng, sLat, sLng).toInt()
-                                  if (dist > 500 && System.currentTimeMillis() - prefs.getLong("sz_alert_${d.id}", 0L) > 600_000L) {
-                                      prefs.edit().putLong("sz_alert_${d.id}", System.currentTimeMillis()).apply()
+                                  if (dist > 500 && nowLocal - prefs.getLong("sz_alert_${d.id}", 0L) > 600_000L) {
+                                      prefs.edit().putLong("sz_alert_${d.id}", nowLocal).apply()
                                       UsageHelper.showLocalAlertNotification(context, 4003, "⚠️ Safe Zone से बाहर!", "बच्चा सुरक्षित दायरे से $dist मीटर दूर है!")
                                   }
                               }
 
                               ChildDeviceInfo(
                                   d.id, d.getString("deviceName") ?: "Child Tablet", d.getString("appVersion") ?: "",
-                                  d.getLong("lastUpdated") ?: 0L, (d.getLong("batteryLevel") ?: -1L).toInt(),
-                                  d.getBoolean("isCharging") ?: false, d.getString("wifiSsid") ?: "अज्ञात",
+                                  remoteTs, serverMs, bat, chg, wifiNow.ifBlank { "अज्ञात" },
                                   (d.getLong("wifiSignal") ?: 0L).toInt(), d.getBoolean("gpsEnabled") ?: true,
                                   cLat, cLng, d.getString("locationAddr") ?: "लोकेशन प्रतीक्षारत", (d.getLong("locationAcc") ?: -1L).toInt(),
                                   sLat, sLng, pin, d.getBoolean("lockSettings") ?: true, d.getBoolean("lockAllApps") ?: false,
@@ -2080,7 +2431,7 @@ jobs:
                                   d.getBoolean("permAdmin") ?: false, d.getBoolean("permOverlay") ?: false,
                                   d.getBoolean("permLocation") ?: false, d.getBoolean("permMic") ?: false,
                                   d.get("blockedPackages"), d.get("installedApps"), d.get("appHistory"),
-                                  d.get("wifiHistory"), d.get("locationHistory")
+                                  d.get("wifiHistory"), d.get("locationHistory"), d.get("searchHistory")
                               )
                           } ?: emptyList()
                       }
@@ -2177,7 +2528,7 @@ jobs:
                       modifier = Modifier.fillMaxSize().padding(inner).padding(horizontal = 14.dp, vertical = 10.dp),
                       verticalArrangement = Arrangement.spacedBy(8.dp)
                   ) {
-                      Text("Family Control v9.0", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                      Text("Family Control v11.0", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                       Text(statusMsg, style = MaterialTheme.typography.bodySmall)
 
                       if (uid.isEmpty()) {
@@ -2241,29 +2592,42 @@ jobs:
 
                           LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                               items(childList) { child ->
-                                  val minsAgo = if (child.lastUpdated > 0L) ((System.currentTimeMillis() - child.lastUpdated) / 60_000L).coerceAtLeast(0L) else -1L
+                                  val nowNow = System.currentTimeMillis()
+                                  val refTime = maxOf(seenHeartbeatMap[child.id] ?: 0L, child.serverUpdatedMillis)
+                                  val minsAgo = if (refTime > 0L) ((nowNow - refTime) / 60_000L).coerceAtLeast(0L) else -1L
                                   val syncBadge = when {
-                                      0L > minsAgo -> "🟡 प्रतीक्षारत"
-                                      2L >= minsAgo -> "🟢 ऑनलाइन"
-                                      10L >= minsAgo -> "🟡 $minsAgo मि. पहले"
+                                      0L > minsAgo -> "🟡 जुड़ रहा है..."
+                                      3L >= minsAgo -> "🟢 ऑनलाइन (लाइव)"
+                                      15L >= minsAgo -> "🟡 $minsAgo मि. पहले सक्रिय"
                                       else -> "🔴 ऑफलाइन ($minsAgo मि.)"
                                   }
                                   val batTxt = if (child.batteryLevel >= 0) " | 🔋 ${child.batteryLevel}%${if (child.isCharging) "⚡" else ""}" else ""
+                                  val clockWrong = child.lastUpdated > 0L && child.serverUpdatedMillis > 0L && abs(child.lastUpdated - child.serverUpdatedMillis) > 600_000L
 
                                   Card(modifier = Modifier.fillMaxWidth()) {
                                       Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                              Column {
+                                              Column(modifier = Modifier.weight(1f)) {
                                                   Text("${child.name} (v${child.appVersion.ifEmpty { "पुराना" }})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                                   Text("$syncBadge$batTxt | 📶 ${child.wifiSsid}", style = MaterialTheme.typography.bodySmall)
                                               }
+                                              TextButton(onClick = {
+                                                  db.collection("devices").document(child.id).update("forceSyncAt", System.currentTimeMillis())
+                                                  statusMsg = "🔄 ताज़ा जानकारी मंगाई जा रही है..."
+                                              }) { Text("🔄 रिफ्रेश") }
                                               TextButton(onClick = { delId = child.id; delName = child.name }) { Text("हटाएं", color = MaterialTheme.colorScheme.error) }
                                           }
 
+                                          if (clockWrong) {
+                                              Text("⏰ नोट: बच्चे के फोन की घड़ी (AM/PM) गलत सेट है।", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                          }
+                                          if (child.batteryLevel in 1..15 && !child.isCharging) {
+                                              Text("🔋 कम बैटरी चेतावनी: सिर्फ़ ${child.batteryLevel}% बैटरी बची है!", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                          }
                                           if (child.parentPin == "1234") {
                                               Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                                                   Text(
-                                                      "⚠️ सुरक्षा चेतावनी: अभी डिफ़ॉल्ट PIN (1234) चालू है! '🛡️ सुरक्षा' टैब में जाकर तुरंत नया PIN सेव करें।",
+                                                      "⚠️ सुरक्षा चेतावनी: अभी डिफ़ॉल्ट PIN (1234) चालू है! '🛡️ सुरक्षा' में जाकर नया PIN सेव करें।",
                                                       modifier = Modifier.padding(8.dp),
                                                       color = MaterialTheme.colorScheme.error,
                                                       style = MaterialTheme.typography.bodySmall
@@ -2283,11 +2647,15 @@ jobs:
                                               }
                                           }
 
-                                          Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                                              FilterChip(selected = selectedTab == 0, onClick = { selectedTab = 0 }, label = { Text("📍 मैप") })
-                                              FilterChip(selected = selectedTab == 1, onClick = { selectedTab = 1 }, label = { Text("📦 Play Store") })
-                                              FilterChip(selected = selectedTab == 2, onClick = { selectedTab = 2 }, label = { Text("💬 चैट/🎤") })
-                                              FilterChip(selected = selectedTab == 3, onClick = { selectedTab = 3 }, label = { Text("🛡️ सुरक्षा") })
+                                          Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                              Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                                  FilterChip(selected = selectedTab == 0, onClick = { selectedTab = 0 }, label = { Text("📍 लाइव मैप") }, modifier = Modifier.weight(1f))
+                                                  FilterChip(selected = selectedTab == 1, onClick = { selectedTab = 1 }, label = { Text("📦 ऐप्स व सर्च") }, modifier = Modifier.weight(1f))
+                                              }
+                                              Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                                  FilterChip(selected = selectedTab == 2, onClick = { selectedTab = 2 }, label = { Text("💬 चैट / 🎤") }, modifier = Modifier.weight(1f))
+                                                  FilterChip(selected = selectedTab == 3, onClick = { selectedTab = 3 }, label = { Text("🛡️ सुरक्षा (PIN)") }, modifier = Modifier.weight(1f))
+                                              }
                                           }
 
                                           HorizontalDivider()
@@ -2340,7 +2708,10 @@ jobs:
                                           } else if (selectedTab == 1) {
                                               val playBlocked = child.blockedPackages.contains("com.android.vending")
                                               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                                  Text("🛒 Google Play Store ऐप लॉक करें", style = MaterialTheme.typography.labelLarge)
+                                                  Column(modifier = Modifier.weight(1f)) {
+                                                      Text("🛒 Google Play Store ऐप लॉक करें", style = MaterialTheme.typography.labelLarge)
+                                                      Text("बंद रखने पर बच्चा सामान्य ऐप्स डाउनलोड कर सकेगा और आपको पता चलेगा", style = MaterialTheme.typography.bodySmall)
+                                                  }
                                                   Switch(checked = playBlocked, onCheckedChange = { chk ->
                                                       val upd = if (chk) (child.blockedPackages + "com.android.vending").distinct() else child.blockedPackages - "com.android.vending"
                                                       db.collection("devices").document(child.id).update("blockedPackages", upd)
@@ -2370,18 +2741,37 @@ jobs:
                                                   Text("👀 Play Store पर देखा गया: ${child.playStoreLastSeen}", style = MaterialTheme.typography.bodySmall)
                                               }
 
+                                              HorizontalDivider()
+                                              Text("🔍 YouTube और Chrome सर्च हिस्ट्री (${child.searchHistory.size}):", style = MaterialTheme.typography.labelLarge)
+                                              if (child.searchHistory.isEmpty()) {
+                                                  Text("बच्चा YouTube या Chrome में जो कुछ सर्च करेगा, यहाँ दिखेगा।", style = MaterialTheme.typography.bodySmall)
+                                              }
+                                              child.searchHistory.take(15).forEach { s ->
+                                                  Text("• [${s.app}] \"${s.query}\" (${s.time})", style = MaterialTheme.typography.bodySmall)
+                                              }
+
+                                              HorizontalDivider()
                                               Text("📜 डाउनलोड और उड़ाने (Uninstall) की पूरी हिस्ट्री:", style = MaterialTheme.typography.labelLarge)
                                               if (child.appHistory.isEmpty()) {
                                                   Text("जब भी बच्चा कोई ऐप डाउनलोड या अनइंस्टॉल करेगा, तारीख-समय व परमिशन के साथ यहाँ दिखेगा।", style = MaterialTheme.typography.bodySmall)
                                               }
                                               child.appHistory.take(25).forEach { h ->
                                                   val icon = if (h.action.contains("उड़ाया")) "🗑️" else "📥"
-                                                  Column(modifier = Modifier.padding(vertical = 3.dp)) {
-                                                      Text("$icon ${h.appName} — ${h.action}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-                                                      Text("स्रोत: ${h.source} | समय: ${h.time}", style = MaterialTheme.typography.bodySmall)
-                                                      if (h.perms != "-") Text("परमिशन: ${h.perms}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                                                      HorizontalDivider()
+                                                  val isHBlocked = h.pkg.isNotEmpty() && child.blockedPackages.contains(h.pkg)
+                                                  Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                      Column(modifier = Modifier.weight(1f)) {
+                                                          Text("$icon ${h.appName} — ${h.action}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                                                          Text("स्रोत: ${h.source} | समय: ${h.time}", style = MaterialTheme.typography.bodySmall)
+                                                          if (h.perms != "-") Text("परमिशन: ${h.perms}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                                      }
+                                                      if (!h.action.contains("उड़ाया") && h.pkg.isNotEmpty()) {
+                                                          Switch(checked = isHBlocked, onCheckedChange = { chk ->
+                                                              val upd = if (chk) (child.blockedPackages + h.pkg).distinct() else child.blockedPackages - h.pkg
+                                                              db.collection("devices").document(child.id).update("blockedPackages", upd)
+                                                          })
+                                                      }
                                                   }
+                                                  HorizontalDivider()
                                               }
                                           } else if (selectedTab == 2) {
                                               Text("🎤 आसपास की आवाज़ सुनें (Live Mic Check):", style = MaterialTheme.typography.labelLarge)
@@ -2401,29 +2791,49 @@ jobs:
                                               }
 
                                               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                  OutlinedButton(enabled = !isPlayingAudio && child.audioTimestamp.isNotEmpty(), onClick = {
-                                                      scope.launch {
-                                                          isPlayingAudio = true
-                                                          try {
-                                                              val snap = db.collection("devices").document(child.id).collection("audio").document("latest").get().await()
-                                                              val b64 = snap.getString("base64") ?: ""
-                                                              if (b64.isNotEmpty()) {
-                                                                  val bytes = Base64.decode(b64, Base64.NO_WRAP)
-                                                                  val f = File(context.cacheDir, "play_ambient.m4a")
-                                                                  f.writeBytes(bytes)
-                                                                  val mp = MediaPlayer()
-                                                                  mp.setDataSource(f.absolutePath)
-                                                                  mp.setOnErrorListener { player, _, _ -> player.release(); isPlayingAudio = false; true }
-                                                                  mp.setOnCompletionListener { player -> player.release(); isPlayingAudio = false }
-                                                                  mp.prepare()
-                                                                  mp.start()
-                                                              } else {
-                                                                  statusMsg = "अभी कोई ऑडियो रिकॉर्ड नहीं मिला"
-                                                                  isPlayingAudio = false
-                                                              }
-                                                          } catch (_: Exception) { isPlayingAudio = false }
-                                                      }
-                                                  }, modifier = Modifier.weight(1f)) { Text(if (isPlayingAudio) "🔊 चल रहा है..." else "▶️ आवाज़ सुनें") }
+                                                  if (!isPlayingAudio) {
+                                                      OutlinedButton(enabled = child.audioTimestamp.isNotEmpty(), onClick = {
+                                                          scope.launch {
+                                                              try {
+                                                                  val snap = db.collection("devices").document(child.id).collection("audio").document("latest").get().await()
+                                                                  val b64 = snap.getString("base64") ?: ""
+                                                                  if (b64.isNotEmpty()) {
+                                                                      val bytes = Base64.decode(b64, Base64.NO_WRAP)
+                                                                      val f = File(context.cacheDir, "play_ambient.m4a")
+                                                                      f.writeBytes(bytes)
+                                                                      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                                                                      val maxM = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                                                                      am.setStreamVolume(AudioManager.STREAM_MUSIC, (maxM * 9) / 10, 0)
+
+                                                                      val mp = MediaPlayer()
+                                                                      mp.setAudioAttributes(
+                                                                          AudioAttributes.Builder()
+                                                                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                                                                              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                                                              .build()
+                                                                      )
+                                                                      mp.setDataSource(f.absolutePath)
+                                                                      mp.setOnErrorListener { player, _, _ -> player.release(); activePlayer = null; true }
+                                                                      mp.setOnCompletionListener { player -> player.release(); activePlayer = null }
+                                                                      mp.prepare()
+                                                                      mp.start()
+                                                                      activePlayer = mp
+                                                                  } else {
+                                                                      statusMsg = "अभी कोई ऑडियो रिकॉर्ड नहीं मिला"
+                                                                  }
+                                                              } catch (_: Exception) { activePlayer = null }
+                                                          }
+                                                      }, modifier = Modifier.weight(1f)) { Text("▶️ आवाज़ सुनें") }
+                                                  } else {
+                                                      Button(
+                                                          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                                          onClick = {
+                                                              try { activePlayer?.stop(); activePlayer?.release() } catch (_: Exception) {}
+                                                              activePlayer = null
+                                                          },
+                                                          modifier = Modifier.weight(1f)
+                                                      ) { Text("⏹️ रोकें (${playSecs}s)") }
+                                                  }
 
                                                   OutlinedButton(onClick = {
                                                       db.collection("devices").document(child.id).update("ringRequestAt", System.currentTimeMillis())
@@ -2461,7 +2871,7 @@ jobs:
                                               val pinDraft = pinMap[child.id] ?: child.parentPin
                                               Text("⏱️ स्क्रीन टाइम लिमिट: Unlimited (कोई समय पाबंदी नहीं)", style = MaterialTheme.typography.bodySmall)
                                               Text(
-                                                  "परमिशन: बैटरी ${if (child.permBattery) "✔" else "✖"} | GPS ${if (child.permLocation) "✔" else "✖"} | Mic ${if (child.permMic) "✔" else "✖"} | पॉप-अप ${if (child.permOverlay) "✔" else "✖"} | मॉनिटर ${if (child.permAccess) "✔" else "✖"} | Admin ${if (child.permAdmin) "✔" else "✖"}",
+                                                  "परमिशन: बैटरी ${if (child.permBattery) "✔" else "✖"} | GPS ${if (child.permLocation) "✔" else "✖"} | Mic ${if (child.permMic) "✔" else "✖"} | मॉनिटर ${if (child.permAccess) "✔" else "✖"} | Admin ${if (child.permAdmin) "✔" else "✖"}",
                                                   style = MaterialTheme.typography.bodySmall
                                               )
 
@@ -2519,6 +2929,23 @@ jobs:
                                                   }) { Text("PIN सेव") }
                                               }
 
+                                              OutlinedButton(
+                                                  onClick = {
+                                                      db.collection("devices").document(child.id).update(
+                                                          mapOf(
+                                                              "clearHistoryAt" to System.currentTimeMillis(),
+                                                              "appHistory" to emptyList<Any>(),
+                                                              "wifiHistory" to emptyList<Any>(),
+                                                              "locationHistory" to emptyList<Any>(),
+                                                              "searchHistory" to emptyList<Any>(),
+                                                              "latestInstallAlert" to ""
+                                                          )
+                                                      )
+                                                      statusMsg = "पुरानी हिस्ट्री साफ़ कर दी गई है!"
+                                                  },
+                                                  modifier = Modifier.fillMaxWidth()
+                                              ) { Text("🗑️ पुरानी हिस्ट्री साफ़ करें (फोन हल्का रखें)") }
+
                                               HorizontalDivider()
                                               Text("फोन के ऐप्स और उनकी परमिशन (बिना टाइम लिमिट के):", style = MaterialTheme.typography.labelLarge)
                                               OutlinedTextField(value = searchQuery, onValueChange = { searchQuery = it }, label = { Text("ऐप खोजें...") }, modifier = Modifier.fillMaxWidth())
@@ -2567,14 +2994,15 @@ jobs:
                                                   ref.update(mapOf("used" to true, "childUid" to uid)).await()
                                                   db.collection("devices").document(uid).set(
                                                       mapOf(
-                                                          "appVersion" to "9.0", "childUid" to uid, "parentUid" to pUid,
+                                                          "appVersion" to "11.0", "childUid" to uid, "parentUid" to pUid,
                                                           "deviceName" to devName.ifBlank { "Child Tablet" }, "pairedCode" to inputCode,
                                                           "blockedPackages" to emptyList<String>(), "installedApps" to apps,
                                                           "parentPin" to "1234", "lockSettings" to true, "lockAllApps" to false,
                                                           "blockSocialMedia" to true, "blockQuickSettings" to true,
                                                           "batteryLevel" to bat, "isCharging" to chg,
                                                           "wifiSsid" to ssid, "wifiSignal" to sig,
-                                                          "lastUpdated" to System.currentTimeMillis()
+                                                          "lastUpdated" to System.currentTimeMillis(),
+                                                          "serverUpdatedAt" to FieldValue.serverTimestamp()
                                                       )
                                                   ).await()
                                                   isPaired = true; autoWizard = true; wizardStep = 0
@@ -2586,7 +3014,7 @@ jobs:
                                       }
                                   ) { Text("डिवाइस लिंक करें") }
                               } else {
-                                  val setupNeeded = !hasLoc || !hasMic || !hasBattery || !hasOverlay || !hasAdmin || !hasAccess || showAdminSetupUnlocked
+                                  val setupNeeded = !hasLoc || !hasMic || !hasBattery || (!isLowRam && !hasOverlay) || !hasAdmin || !hasAccess || showAdminSetupUnlocked
 
                                   if (setupNeeded) {
                                       Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
@@ -2610,8 +3038,10 @@ jobs:
                                               OutlinedButton(onClick = { UsageHelper.openBatteryOptimizationSettings(context) }, modifier = Modifier.fillMaxWidth()) {
                                                   Text(if (hasBattery) "2. बैकग्राउंड बैटरी: चालू है ✔" else "2. बैकग्राउंड बैटरी छूट दें")
                                               }
-                                              OutlinedButton(onClick = { UsageHelper.openOverlaySettings(context) }, modifier = Modifier.fillMaxWidth()) {
-                                                  Text(if (hasOverlay) "3. लॉक स्क्रीन पॉप-अप: चालू है ✔" else "3. लॉक स्क्रीन पॉप-अप अनुमति दें")
+                                              if (!isLowRam) {
+                                                  OutlinedButton(onClick = { UsageHelper.openOverlaySettings(context) }, modifier = Modifier.fillMaxWidth()) {
+                                                      Text(if (hasOverlay) "3. लॉक स्क्रीन पॉप-अप: चालू है ✔" else "3. लॉक स्क्रीन पॉप-अप अनुमति दें")
+                                                  }
                                               }
                                               Button(
                                                   colors = ButtonDefaults.buttonColors(containerColor = if (hasAdmin) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary),
@@ -2630,7 +3060,7 @@ jobs:
                                                   Text("6. Redmi Autostart चालू करें")
                                               }
                                               OutlinedButton(onClick = { UsageHelper.openMiuiOtherPermissions(context) }, modifier = Modifier.fillMaxWidth()) {
-                                                  Text("7. Redmi बैकग्राउंड पॉप-अप अनुमति")
+                                                  Text("7. Redmi बैकग्राउंड पॉप-अप (Always allow करें)")
                                               }
                                               if (showAdminSetupUnlocked) {
                                                   TextButton(onClick = { showAdminSetupUnlocked = false }) { Text("सेटअप स्क्रीन वापस छिपाएं") }
@@ -2700,12 +3130,6 @@ jobs:
               }
           }
           EOF
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
 
       - name: Accept Android SDK Licenses
         run: |
