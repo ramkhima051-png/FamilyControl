@@ -1967,7 +1967,7 @@ jobs:
                               withTimeout(8_000L) {
                                   db.collection("devices").document(validUid).get(Source.SERVER).await()
                               }
-                          } catch (_: Exception) null }
+                          } catch (_: Exception) { null }
 
                           if (srvSnap != null && srvSnap.exists()) {
                               val srvMs = srvSnap.getTimestamp("serverUpdatedAt")?.toDate()?.time ?: 0L
