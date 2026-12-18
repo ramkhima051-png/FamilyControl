@@ -523,8 +523,8 @@ jobs:
                       SyncWorker.enqueueImmediate(appCtx)
 
                       val src = when (act) {
-                          Intent.ACTION_ACTION_POWER_CONNECTED -> "power_conn"
-                          Intent.ACTION_ACTION_POWER_DISCONNECTED -> "power_disc"
+                          Intent.ACTION_POWER_CONNECTED -> "power_conn"
+                          Intent.ACTION_POWER_DISCONNECTED -> "power_disc"
                           Intent.ACTION_USER_PRESENT -> "screen_on"
                           LocationManager.PROVIDERS_CHANGED_ACTION -> "gps_change"
                           "com.example.parentalcontrol.RESTART_MONITOR" -> "watchdog"
@@ -539,7 +539,6 @@ jobs:
                           source = src
                       )
 
-                      // Fix #4: Avoid calling startForegroundService from watchdog alarm on Android 12+ background
                       if (act == Intent.ACTION_BOOT_COMPLETED ||
                           act == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
                           act == Intent.ACTION_MY_PACKAGE_REPLACED
@@ -943,7 +942,6 @@ jobs:
                   } catch (_: Exception) { null }
               }
 
-              // Fix #8: Return immediately when GPS is disabled or permission is missing
               suspend fun getBestLocationFresh(context: Context, forceFresh: Boolean): Location? {
                   val cached = getBestLocationCached(context)
                   if (!hasLocationPerm(context) || !isLocationEnabled(context)) return cached
@@ -1725,7 +1723,6 @@ jobs:
                       if (doc != null) applyRemoteRules(appCtx, doc, allowRing = true)
                   }
 
-                  // Fix #5: Order by serverTs descending so wrong tablet clock never hides messages
                   msgListener?.remove()
                   msgListener = db.collection("devices").document(validUid).collection("messages")
                       .orderBy("serverTs", Query.Direction.DESCENDING).limit(1)
@@ -1883,7 +1880,6 @@ jobs:
                           "lastSyncError" to ""
                       )
 
-                      // Fix #2: Only overwrite location fields when a valid Location is available
                       if (loc != null) {
                           val lat = loc.latitude
                           val lng = loc.longitude
@@ -2001,7 +1997,6 @@ jobs:
                       prefs.edit().putString("last_sync_status", "✅ सिंक सफल (बैटरी: $bat% | $ssid | $syncLabel)").apply()
                       true
                   } catch (e: FirebaseFirestoreException) {
-                      // Fix #7: Stop endless retry loop if parent removed this device
                       if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
                           prefs.edit()
                               .putBoolean("is_child_paired", false)
@@ -2284,7 +2279,6 @@ jobs:
                   return START_STICKY
               }
 
-              // Fix #6: Attempt anonymous sign-in instead of immediately stopping when uid is not yet loaded
               private fun ensureAuthAndAttach() {
                   if (devReg != null) return
                   val auth = FirebaseAuth.getInstance()
@@ -2319,7 +2313,6 @@ jobs:
                           ParentAlertHelper.processDeviceAlerts(applicationContext, d, nowLocal)
                           if (!chatRegs.containsKey(d.id)) {
                               val devName = d.getString("deviceName") ?: "Child Device"
-                              // Fix #5: Order by serverTs descending so wrong tablet clock never hides alerts
                               val reg = db.collection("devices").document(d.id).collection("messages")
                                   .orderBy("serverTs", Query.Direction.DESCENDING).limit(1)
                                   .addSnapshotListener { cSnap, _ ->
@@ -2610,7 +2603,6 @@ jobs:
               var statusMsg by remember { mutableStateOf("Firebase से जुड़ रहा है...") }
               var busy by remember { mutableStateOf(false) }
 
-              // Parent states
               var pairingCode by remember { mutableStateOf("") }
               var pairingExp by remember { mutableStateOf(0L) }
               var codeRemSecs by remember { mutableStateOf(0L) }
@@ -2629,7 +2621,6 @@ jobs:
               var parentBgAlerts by remember { mutableStateOf(prefs.getBoolean("parent_bg_alerts_enabled", true)) }
               var parentUnlocked by remember { mutableStateOf(!prefs.getBoolean("parent_app_lock", false)) }
 
-              // Child states
               var inputCode by remember { mutableStateOf("") }
               var devName by remember { mutableStateOf(Build.MODEL ?: "Child Tablet") }
               var childChatInput by remember { mutableStateOf("") }
@@ -2649,7 +2640,6 @@ jobs:
               var lastSyncNote by remember { mutableStateOf(prefs.getString("last_sync_status", "") ?: "") }
               var childClockWrong by remember { mutableStateOf(prefs.getBoolean("clock_wrong_flag", false)) }
 
-              // PIN dialog
               var pinTarget by remember { mutableStateOf("") }
               var enteredPin by remember { mutableStateOf("") }
               var pinError by remember { mutableStateOf("") }
@@ -2783,7 +2773,6 @@ jobs:
                   }
               }
 
-              // Fix #5: Order chat messages by serverTs descending
               val activeChildId = if (mode == "parent") childList.firstOrNull()?.id ?: "" else uid
               DisposableEffect(mode, activeChildId) {
                   if (activeChildId.isEmpty() || mode.isEmpty()) onDispose {}
@@ -3438,7 +3427,6 @@ jobs:
                                           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                               Text("🛠️ सटीक लोकेशन व डिलीट सुरक्षा सेटअप", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                               Text("Precise लोकेशन, 'Allow all the time', बैटरी छूट और Admin चालू होते ही यह बॉक्स छिप जाएगा।", style = MaterialTheme.typography.bodySmall)
-                                              // Fix #9: Clear note on Admin vs Device Owner
                                               if (!isOwner) {
                                                   Text(
                                                       "नोट: साधारण Admin से केवल सीधा Uninstall रुकता है; Settings से हटाने से बचाने के लिए ADB द्वारा Device Owner सेट करना होता है।",
