@@ -3583,49 +3583,41 @@ jobs:
           name: FamilyControl-Real-APK
           path: app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Upload APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE_TAG="v17.0-latest"
+          APK_FILE="app/build/outputs/apk/debug/app-debug.apk"
+          gh release delete "$RELEASE_TAG" --yes --cleanup-tag || true
+          gh release create "$RELEASE_TAG" "$APK_FILE" \
+            --target "${{ github.sha }}" \
+            --title "FamilyControl v17.0 Latest" \
+            --notes "Automated build #${{ github.run_number }}"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Upload APK to Firebase & Update Firestore
+      - name: Update Firestore with APK Info
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          STORAGE_BUCKET: "familycontrol-75349.firebasestorage.app"
           RUN_NUMBER: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
         run: |
           npm init -y > /dev/null 2>&1
           npm install firebase-admin > /dev/null 2>&1
           cat << 'EOF' > deploy.js
           const admin = require('firebase-admin');
-          const fs = require('fs');
 
           const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
           admin.initializeApp({
-            credential: admin.credential.cert(serviceAccount),
-            storageBucket: process.env.STORAGE_BUCKET
+            credential: admin.credential.cert(serviceAccount)
           });
 
           async function run() {
-            const apkPath = 'app/build/outputs/apk/debug/app-debug.apk';
-            if (!fs.existsSync(apkPath)) {
-              throw new Error('APK not found at ' + apkPath);
-            }
-
-            const bucket = admin.storage().bucket();
-            const destination = 'releases/FamilyControl-latest.apk';
-
-            await bucket.upload(apkPath, {
-              destination,
-              metadata: {
-                contentType: 'application/vnd.android.package-archive',
-                cacheControl: 'no-cache, max-age=0'
-              }
-            });
-
-            const file = bucket.file(destination);
-            await file.makePublic();
-            const downloadUrl = `https://storage.googleapis.com/${process.env.STORAGE_BUCKET}/${destination}`;
+            const downloadUrl = `https://github.com/${process.env.REPO}/releases/download/v17.0-latest/app-debug.apk`;
 
             await admin.firestore().collection('appConfig').doc('latest').set({
               versionCode: 17,
@@ -3635,8 +3627,7 @@ jobs:
               updatedAt: admin.firestore.FieldValue.serverTimestamp()
             }, { merge: true });
 
-            console.log('Uploaded APK:', downloadUrl);
-            console.log('Updated Firestore appConfig/latest');
+            console.log('Updated Firestore appConfig/latest ->', downloadUrl);
           }
 
           run().catch((err) => {
