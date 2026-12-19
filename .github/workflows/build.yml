@@ -94,7 +94,7 @@ jobs:
           kotlin.code.style=official
           EOF
 
-          VC=$((100 + ${{ github.run_number }}))
+          VC=$((100 + $GITHUB_RUN_NUMBER))
 
           cat << 'EOF' > app/build.gradle
           plugins {
