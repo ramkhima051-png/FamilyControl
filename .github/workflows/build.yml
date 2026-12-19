@@ -104,7 +104,12 @@ jobs:
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
-              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { viewBinding = false }
+          }
+          kotlin {
+              compilerOptions {
+                  jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+              }
           }
           dependencies {
               implementation(platform("com.google.firebase:firebase-bom:33.7.0"))
@@ -243,11 +248,10 @@ jobs:
                       if (intent.action == Intent.ACTION_PACKAGE_ADDED || intent.action == Intent.ACTION_PACKAGE_REMOVED) {
                           val pkg = intent.data?.schemeSpecificPart ?: return
                           val action = if (intent.action == Intent.ACTION_PACKAGE_ADDED) "INSTALLED" else "REMOVED"
-                          val entry = mapOf(
-                              "action" to action,
-                              "pkg" to pkg,
-                              "ts" to System.currentTimeMillis()
-                          )
+                          val entry = HashMap<String, Any>()
+                          entry["action"] = action
+                          entry["pkg"] = pkg
+                          entry["ts"] = System.currentTimeMillis()
                           FirebaseDatabase.getInstance().reference
                               .child("devices").child(code).child("history").child("apps")
                               .push().setValue(entry)
@@ -288,7 +292,7 @@ jobs:
               private var recorder: MediaRecorder? = null
 
               private val updateUrl = "https://github.com/ramkhima051-png/FamilyControl/releases/latest/download/app-debug.apk"
-              private val socialBlockList = listOf(
+              private val socialBlockList: List<String> = listOf(
                   "com.instagram.android",
                   "com.instagram.lite",
                   "com.facebook.katana",
@@ -300,6 +304,8 @@ jobs:
                   "com.dts.freefireth",
                   "com.dts.freefiremax"
               )
+
+              override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onCreate() {
                   super.onCreate()
@@ -323,7 +329,8 @@ jobs:
               private fun createChannel() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       val ch = NotificationChannel("fc_master", "System Monitor", NotificationManager.IMPORTANCE_LOW)
-                      (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(ch)
                   }
               }
 
@@ -370,16 +377,16 @@ jobs:
                       }
                       "SOCIAL_LOCK" -> if (isOwner) {
                           val lock = target == "true"
-                          socialBlockList.forEach { setHidden(it, lock) }
+                          for (pkg in socialBlockList) setHidden(pkg, lock)
                           applyChromeBlocklist(lock)
                           syncAll()
                       }
                       "STUDY_ON" -> {
-                          socialBlockList.forEach { setHidden(it, true) }
+                          for (pkg in socialBlockList) setHidden(pkg, true)
                           syncAll()
                       }
                       "STUDY_OFF" -> {
-                          socialBlockList.forEach { setHidden(it, false) }
+                          for (pkg in socialBlockList) setHidden(pkg, false)
                           syncAll()
                       }
                       "HIDE" -> setHidden(target, true)
@@ -416,10 +423,13 @@ jobs:
                           startActivity(i)
                       }
                       "LOCK_INFO" -> if (isOwner && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                          dpm.setDeviceOwnerLockScreenInfo(adminComponent, target.ifEmpty { null })
+                          dpm.setDeviceOwnerLockScreenInfo(adminComponent, if (target.isEmpty()) null else target)
                       }
-                      "AMBIENT_AUDIO" -> recordAmbientClip(target.toIntOrNull() ?: 15)
-                      "UPDATE" -> silentUpdate(target.ifEmpty { updateUrl })
+                      "AMBIENT_AUDIO" -> {
+                          val sec = target.toIntOrNull() ?: 15
+                          recordAmbientClip(sec)
+                      }
+                      "UPDATE" -> silentUpdate(if (target.isEmpty()) updateUrl else target)
                   }
               }
 
@@ -472,13 +482,16 @@ jobs:
                               prepare()
                               start()
                           }
-                          Thread.sleep(seconds.coerceIn(5, 30) * 1000L)
+                          val clamped = if (seconds < 5) 5 else if (seconds > 30) 30 else seconds
+                          Thread.sleep(clamped * 1000L)
                           recorder?.stop()
                           recorder?.release()
                           recorder = null
-                          db.child("devices").child(code).child("lastAudio").setValue(
-                              mapOf("file" to file.name, "sizeKb" to (file.length() / 1024), "ts" to System.currentTimeMillis())
-                          )
+                          val info = HashMap<String, Any>()
+                          info["file"] = file.name
+                          info["sizeKb"] = file.length() / 1024
+                          info["ts"] = System.currentTimeMillis()
+                          db.child("devices").child(code).child("lastAudio").setValue(info)
                       } catch (_: Exception) {}
                   }.start()
               }
@@ -515,70 +528,82 @@ jobs:
                   val lng = loc?.longitude ?: 71.756
 
                   val pm = packageManager
-                  val apps = pm.getInstalledApplications(0)
-                      .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || socialBlockList.contains(it.packageName) }
-                      .filter { it.packageName != packageName }
-                      .map {
-                          val hidden = if (isOwner) try { dpm.isApplicationHidden(adminComponent, it.packageName) } catch (_: Exception) { false } else false
-                          mapOf("pkg" to it.packageName, "name" to pm.getApplicationLabel(it).toString(), "hidden" to hidden)
-                      }
+                  val installed = pm.getInstalledApplications(0)
+                  val apps = ArrayList<HashMap<String, Any>>()
+                  for (appInfo in installed) {
+                      val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                      if (isSys && !socialBlockList.contains(appInfo.packageName)) continue
+                      if (appInfo.packageName == packageName) continue
+                      val hidden = if (isOwner) {
+                          try { dpm.isApplicationHidden(adminComponent, appInfo.packageName) } catch (_: Exception) { false }
+                      } else false
+                      val item = HashMap<String, Any>()
+                      item["pkg"] = appInfo.packageName
+                      item["name"] = pm.getApplicationLabel(appInfo).toString()
+                      item["hidden"] = hidden
+                      apps.add(item)
+                  }
 
-                  val status = mapOf(
-                      "isOwner" to isOwner,
-                      "battery" to battery,
-                      "charging" to charging,
-                      "wifi" to ssid,
-                      "lat" to lat,
-                      "lng" to lng,
-                      "camOff" to if (isOwner) dpm.getCameraDisabled(adminComponent) else false,
-                      "version" to "v23.0 MASTER",
-                      "updatedAt" to System.currentTimeMillis(),
-                      "apps" to apps
-                  )
+                  val status = HashMap<String, Any>()
+                  status["isOwner"] = isOwner
+                  status["battery"] = battery
+                  status["charging"] = charging
+                  status["wifi"] = ssid
+                  status["lat"] = lat
+                  status["lng"] = lng
+                  status["camOff"] = if (isOwner) dpm.getCameraDisabled(adminComponent) else false
+                  status["version"] = "v23.0 MASTER"
+                  status["updatedAt"] = System.currentTimeMillis()
+                  status["apps"] = apps
+
                   val devRef = db.child("devices").child(code)
                   devRef.updateChildren(status)
 
                   if (loc != null) {
-                      devRef.child("history").child("locations").push().setValue(
-                          mapOf("lat" to lat, "lng" to lng, "wifi" to ssid, "ts" to System.currentTimeMillis())
-                      )
+                      val locEntry = HashMap<String, Any>()
+                      locEntry["lat"] = lat
+                      locEntry["lng"] = lng
+                      locEntry["wifi"] = ssid
+                      locEntry["ts"] = System.currentTimeMillis()
+                      devRef.child("history").child("locations").push().setValue(locEntry)
                   }
                   syncCallsAndSms(devRef)
               }
 
               private fun syncCallsAndSms(devRef: DatabaseReference) {
                   try {
-                      val calls = mutableListOf>()
+                      val calls = ArrayList<HashMap<String, Any>>()
                       contentResolver.query(
                           CallLog.Calls.CONTENT_URI,
                           arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.TYPE, CallLog.Calls.DURATION, CallLog.Calls.DATE),
                           null, null, "${CallLog.Calls.DATE} DESC LIMIT 15"
                       )?.use { c ->
                           while (c.moveToNext()) {
-                              calls.add(mapOf(
-                                  "num" to (c.getString(0) ?: ""),
-                                  "type" to c.getInt(1),
-                                  "dur" to c.getLong(2),
-                                  "ts" to c.getLong(3)
-                              ))
+                              val m = HashMap<String, Any>()
+                              m["num"] = c.getString(0) ?: ""
+                              m["type"] = c.getInt(1)
+                              m["dur"] = c.getLong(2)
+                              m["ts"] = c.getLong(3)
+                              calls.add(m)
                           }
                       }
                       devRef.child("history").child("calls").setValue(calls)
                   } catch (_: Exception) {}
 
                   try {
-                      val sms = mutableListOf>()
+                      val sms = ArrayList<HashMap<String, Any>>()
                       contentResolver.query(
                           Telephony.Sms.CONTENT_URI,
                           arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
                           null, null, "${Telephony.Sms.DATE} DESC LIMIT 15"
                       )?.use { c ->
                           while (c.moveToNext()) {
-                              sms.add(mapOf(
-                                  "addr" to (c.getString(0) ?: ""),
-                                  "body" to (c.getString(1) ?: "").take(120),
-                                  "ts" to c.getLong(2)
-                              ))
+                              val m = HashMap<String, Any>()
+                              m["addr"] = c.getString(0) ?: ""
+                              val body = c.getString(1) ?: ""
+                              m["body"] = if (body.length > 120) body.substring(0, 120) else body
+                              m["ts"] = c.getLong(2)
+                              sms.add(m)
                           }
                       }
                       devRef.child("history").child("sms").setValue(sms)
@@ -626,12 +651,14 @@ jobs:
           import android.widget.*
           import com.google.firebase.database.*
 
+          class AppItem(val pkg: String, val name: String, val hidden: Boolean)
+
           class MainActivity : Activity() {
               private lateinit var db: DatabaseReference
               private lateinit var prefs: SharedPreferences
               private val updateUrl = "https://github.com/ramkhima051-png/FamilyControl/releases/latest/download/app-debug.apk"
 
-              private var allApps = listOf>()
+              private val allApps = ArrayList<AppItem>()
               private var currentTab = 0
               private var latestStatus: DataSnapshot? = null
 
@@ -699,10 +726,10 @@ jobs:
                       orientation = LinearLayout.HORIZONTAL
                       setBackgroundColor(Color.parseColor("#1E1E1E"))
                   }
-                  val tabs = listOf("🏠\nहोम", "🎛️\nकंट्रोल", "📱\nऐप्स", "📜\nहिस्ट्री")
-                  tabs.forEachIndexed { idx, label ->
+                  val tabs = arrayOf("🏠\nहोम", "🎛️\nकंट्रोल", "📱\nऐप्स", "📜\nहिस्ट्री")
+                  for (idx in tabs.indices) {
                       val b = Button(this).apply {
-                          text = label
+                          text = tabs[idx]
                           textSize = 11f
                           layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                           setOnClickListener { currentTab = idx; renderTab(code, body) }
@@ -716,14 +743,16 @@ jobs:
                   db.child("devices").child(code).addValueEventListener(object : ValueEventListener {
                       override fun onDataChange(snap: DataSnapshot) {
                           latestStatus = snap
-                          val list = mutableListOf>()
+                          val temp = ArrayList<AppItem>()
                           for (ch in snap.child("apps").children) {
                               val pkg = ch.child("pkg").getValue(String::class.java) ?: continue
                               val name = ch.child("name").getValue(String::class.java) ?: pkg
                               val hidden = ch.child("hidden").getValue(Boolean::class.java) ?: false
-                              list.add(mapOf("pkg" to pkg, "name" to name, "hidden" to hidden))
+                              temp.add(AppItem(pkg, name, hidden))
                           }
-                          allApps = list.sortedBy { it["name"].toString().lowercase() }
+                          temp.sortBy { it.name.lowercase() }
+                          allApps.clear()
+                          allApps.addAll(temp)
                           renderTab(code, body)
                       }
                       override fun onCancelled(e: DatabaseError) {}
@@ -756,6 +785,7 @@ jobs:
                   }
                   val wv = WebView(this).apply {
                       layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 560)
+                      @Suppress("SetJavaScriptEnabled")
                       settings.javaScriptEnabled = true
                       webViewClient = WebViewClient()
                       loadUrl("https://www.openstreetmap.org/?mlat=$lat&mlon=$lng#map=16/$lat/$lng")
@@ -777,7 +807,7 @@ jobs:
                   val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 16) }
                   fun row(vararg bs: Button) {
                       val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                      bs.forEach { r.addView(it) }
+                      for (b in bs) r.addView(b)
                       l.addView(r)
                   }
                   row(
@@ -819,23 +849,21 @@ jobs:
                   val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                   fun draw(q: String) {
                       container.removeAllViews()
-                      allApps.filter { it["name"].toString().lowercase().contains(q) }.forEach { a ->
-                          val pkg = a["pkg"].toString()
-                          val name = a["name"].toString()
-                          val hidden = a["hidden"] as Boolean
+                      for (a in allApps) {
+                          if (q.isNotEmpty() && !a.name.lowercase().contains(q)) continue
                           val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                           val tv = TextView(this).apply {
-                              text = "${if (hidden) "🚫" else "✅"} $name"
+                              text = "${if (a.hidden) "🚫" else "✅"} ${a.name}"
                               setTextColor(Color.WHITE)
                               layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                           }
                           val btnH = Button(this).apply {
-                              text = if (hidden) "वापस" else "गायब"
-                              setOnClickListener { queue(code, if (hidden) "UNHIDE" else "HIDE", pkg) }
+                              text = if (a.hidden) "वापस" else "गायब"
+                              setOnClickListener { queue(code, if (a.hidden) "UNHIDE" else "HIDE", a.pkg) }
                           }
                           val btnD = Button(this).apply {
                               text = "🗑️"
-                              setOnClickListener { queue(code, "UNINSTALL", pkg) }
+                              setOnClickListener { queue(code, "UNINSTALL", a.pkg) }
                           }
                           r.addView(tv); r.addView(btnH); r.addView(btnD)
                           container.addView(r)
@@ -873,16 +901,23 @@ jobs:
               }
 
               private fun queue(code: String, action: String, target: String) {
-                  db.child("devices").child(code).child("queue").push().setValue(
-                      mapOf("action" to action, "target" to target, "ts" to System.currentTimeMillis())
-                  )
+                  val m = HashMap<String, Any>()
+                  m["action"] = action
+                  m["target"] = target
+                  m["ts"] = System.currentTimeMillis()
+                  db.child("devices").child(code).child("queue").push().setValue(m)
                   Toast.makeText(this, "क्यू में गया: $action", Toast.LENGTH_SHORT).show()
               }
           }
           EOF
 
       - name: Build Debug APK
-        run: chmod +x gradlew 2>/dev/null || true; gradle assembleDebug --no-daemon
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle wrapper --gradle-version 8.7 && ./gradlew assembleDebug --no-daemon
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
