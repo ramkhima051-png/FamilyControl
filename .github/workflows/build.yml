@@ -1,8 +1,10 @@
-name: Build FamilyControl v18.0
+name: Build FamilyControl v19.0 Auto-Update
 
 on:
   push:
     branches: [ main, master ]
+    paths-ignore:
+      - 'familycontrol.keystore'
   workflow_dispatch:
 
 permissions:
@@ -21,6 +23,22 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+
+      - name: Ensure Fixed Keystore Exists
+        run: |
+          if [ ! -f "familycontrol.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore familycontrol.keystore \
+              -alias familykey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass family1234 -keypass family1234 \
+              -dname "CN=FamilyControl, OU=App, O=Home, L=City, S=State, C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add familycontrol.keystore
+            git commit -m "Save permanent signing keystore"
+            git push
+          fi
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -76,6 +94,8 @@ jobs:
           kotlin.code.style=official
           EOF
 
+          VC=$((100 + ${{ github.run_number }}))
+
           cat << 'EOF' > app/build.gradle
           plugins {
               id 'com.android.application'
@@ -91,12 +111,25 @@ jobs:
                   applicationId "com.example.parentalcontrol"
                   minSdk 26
                   targetSdk 33
-                  versionCode 18
-                  versionName "18.0"
+                  versionCode VERSION_CODE_HERE
+                  versionName "19.0.VERSION_CODE_HERE"
+              }
+
+              signingConfigs {
+                  fixedKey {
+                      storeFile file("../familycontrol.keystore")
+                      storePassword "family1234"
+                      keyAlias "familykey"
+                      keyPassword "family1234"
+                  }
               }
 
               buildTypes {
+                  debug {
+                      signingConfig signingConfigs.fixedKey
+                  }
                   release {
+                      signingConfig signingConfigs.fixedKey
                       minifyEnabled false
                   }
               }
@@ -118,6 +151,8 @@ jobs:
           }
           EOF
 
+          sed -i "s/VERSION_CODE_HERE/$VC/g" app/build.gradle
+
           cat << 'EOF' > app/src/main/res/xml/device_admin_receiver.xml
           <?xml version="1.0" encoding="utf-8"?>
           <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
@@ -137,6 +172,7 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
               <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -175,6 +211,7 @@ jobs:
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                       </intent-filter>
                   </receiver>
 
@@ -211,7 +248,8 @@ jobs:
 
           class BootReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent) {
-                  if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
+                      intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
                       val prefs = context.getSharedPreferences("fc_prefs", Context.MODE_PRIVATE)
                       if (prefs.getString("mode", "") == "child") {
                           val svc = Intent(context, ChildCommandService::class.java)
@@ -234,8 +272,11 @@ jobs:
           import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageInstaller
           import android.os.Build
           import android.os.UserManager
+          import java.net.HttpURLConnection
+          import java.net.URL
 
           object MdmHelper {
               private fun dpm(c: Context) = c.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
@@ -286,6 +327,44 @@ jobs:
                       val pi = PendingIntent.getBroadcast(c, pkg.hashCode(), intent, flags)
                       c.packageManager.packageInstaller.uninstall(pkg, pi.intentSender)
                   } catch (_: Exception) {}
+              }
+
+              fun silentUpdateFromUrl(c: Context, apkUrl: String) {
+                  if (!isDeviceOwner(c) || apkUrl.isBlank()) return
+                  Thread {
+                      try {
+                          val conn = URL(apkUrl).openConnection() as HttpURLConnection
+                          conn.instanceFollowRedirects = true
+                          conn.connectTimeout = 20000
+                          conn.readTimeout = 30000
+                          conn.connect()
+
+                          if (conn.responseCode in 200..299) {
+                              val installer = c.packageManager.packageInstaller
+                              val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                              val sessionId = installer.createSession(params)
+                              val session = installer.openSession(sessionId)
+
+                              session.openWrite("update_apk", 0, -1).use { out ->
+                                  conn.inputStream.use { input ->
+                                      input.copyTo(out)
+                                  }
+                                  session.fsync(out)
+                              }
+
+                              val intent = Intent(c, AdminReceiver::class.java)
+                              val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                  PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                              } else {
+                                  PendingIntent.FLAG_UPDATE_CURRENT
+                              }
+                              val pi = PendingIntent.getBroadcast(c, 999, intent, flags)
+                              session.commit(pi.intentSender)
+                              session.close()
+                          }
+                          conn.disconnect()
+                      } catch (_: Exception) {}
+                  }.start()
               }
 
               @Suppress("DEPRECATION")
@@ -375,6 +454,7 @@ jobs:
                                   "HIDE_APP" -> MdmHelper.setAppHidden(this, pkg, true)
                                   "UNHIDE_APP" -> MdmHelper.setAppHidden(this, pkg, false)
                                   "UNINSTALL_APP" -> MdmHelper.silentUninstallApp(this, pkg)
+                                  "UPDATE_APP" -> MdmHelper.silentUpdateFromUrl(this, pkg)
                                   "UNLOCK_FAMILY_CONTROL" -> MdmHelper.removeDeviceOwnerLock(this)
                                   "REFRESH_APPS" -> syncAppsAsync(code)
                               }
@@ -480,7 +560,7 @@ jobs:
                       gravity = Gravity.CENTER_HORIZONTAL
                   }
                   val title = TextView(this).apply {
-                      text = "Family Control v18.0"
+                      text = "Family Control v19.0"
                       textSize = 24f
                       setTextColor(Color.BLACK)
                       setPadding(0, 0, 0, 32)
@@ -543,7 +623,7 @@ jobs:
                   }
                   val status = TextView(this).apply {
                       val ownerTxt = if (MdmHelper.isDeviceOwner(this@MainActivity)) "✅ Device Owner: ACTIVE" else "❌ Device Owner: OFF"
-                      text = "Family Control v18.0 (Child)\n\nCode: $code\n$ownerTxt\n\nसुरक्षा चालू है।"
+                      text = "Family Control v19.0 (Child)\n\nCode: $code\n$ownerTxt\n\nऑटो-अपडेट और सुरक्षा चालू है।"
                       textSize = 18f
                       gravity = Gravity.CENTER
                       setTextColor(Color.BLACK)
@@ -571,16 +651,36 @@ jobs:
                       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                       setOnClickListener { sendCmd(code, "REFRESH_APPS", "") }
                   }
+                  val btnUpdate = Button(this).apply {
+                      text = "🚀 अपडेट"
+                      setBackgroundColor(Color.parseColor("#1976D2"))
+                      setTextColor(Color.WHITE)
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      setOnClickListener {
+                          val input = EditText(this@MainActivity).apply {
+                              setText("https://github.com/ramkhima051-png/FamilyControl/releases/latest/download/app-debug.apk")
+                          }
+                          AlertDialog.Builder(this@MainActivity)
+                              .setTitle("बहन के फ़ोन में साइलेंट अपडेट")
+                              .setMessage("नए APK का लिंक जाँचें और भेजें (बिना हाथ लगाए अपडेट हो जाएगा):")
+                              .setView(input)
+                              .setPositiveButton("अपडेट भेजें") { _, _ ->
+                                  sendCmd(code, "UPDATE_APP", input.text.toString().trim())
+                              }
+                              .setNegativeButton("रद्द करें", null)
+                              .show()
+                      }
+                  }
                   val btnUnlock = Button(this).apply {
-                      text = "🔓 लॉक हटाएँ"
+                      text = "🔓 लॉक"
                       setBackgroundColor(Color.parseColor("#D32F2F"))
                       setTextColor(Color.WHITE)
                       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                       setOnClickListener {
                           AlertDialog.Builder(this@MainActivity)
                               .setTitle("Family Control का लॉक हटाएँ?")
-                              .setMessage("यह दबाने से बहन के फ़ोन से Device Owner लॉक हट जाएगा और आप Family Control को डिलीट कर सकेंगे।")
-                              .setPositiveButton("हाँ, लॉक हटाएँ") { _, _ ->
+                              .setMessage("यह दबाने से बहन के फ़ोन से Device Owner लॉक हट जाएगा।")
+                              .setPositiveButton("हाँ, हटाएँ") { _, _ ->
                                   sendCmd(code, "UNLOCK_FAMILY_CONTROL", "")
                               }
                               .setNegativeButton("रद्द करें", null)
@@ -588,6 +688,7 @@ jobs:
                       }
                   }
                   btnRow.addView(btnRefresh)
+                  btnRow.addView(btnUpdate)
                   btnRow.addView(btnUnlock)
 
                   val scroll = ScrollView(this)
@@ -691,14 +792,14 @@ jobs:
           }
           EOF
 
-      - name: Build Debug APK
+      - name: Build Fixed-Key APK
         run: gradle assembleDebug --no-daemon
 
       - name: Upload APK to Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v18.0-${{ github.run_number }}
-          name: FamilyControl v18.0 (Build ${{ github.run_number }})
+          tag_name: v19.0-${{ github.run_number }}
+          name: FamilyControl v19.0 (Build ${{ github.run_number }})
           files: app/build/outputs/apk/debug/app-debug.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
