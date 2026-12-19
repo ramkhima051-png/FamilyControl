@@ -29,15 +29,13 @@ jobs:
 
       - name: Prepare Clean Project Structure
         run: |
-          # 1. google-services.json को ढूँढकर सुरक्षित रखें
           GS_FILE=$(find . -maxdepth 3 -name "google-services.json" | head -n 1)
           if [ -z "$GS_FILE" ]; then
-            echo "ERROR: google-services.json नहीं मिली! कृपया इसे रिपॉज़िटरी में अपलोड करें।"
+            echo "ERROR: google-services.json नहीं मिली!"
             exit 1
           fi
           cp "$GS_FILE" /tmp/google-services.json
 
-          # 2. पुराने कोड और पुरानी gradle फ़ाइलें साफ़ करें
           rm -rf app/src
           rm -f settings.gradle.kts build.gradle.kts app/build.gradle.kts
 
@@ -45,7 +43,6 @@ jobs:
           mkdir -p app/src/main/res/xml
           cp /tmp/google-services.json app/google-services.json
 
-          # 3. settings.gradle
           cat << 'EOF' > settings.gradle
           pluginManagement {
               repositories {
@@ -65,7 +62,6 @@ jobs:
           include ':app'
           EOF
 
-          # 4. Root build.gradle
           cat << 'EOF' > build.gradle
           plugins {
               id 'com.android.application' version '8.2.2' apply false
@@ -74,14 +70,12 @@ jobs:
           }
           EOF
 
-          # 5. gradle.properties
           cat << 'EOF' > gradle.properties
           org.gradle.jvmargs=-Xmx2048m
           android.useAndroidX=true
           kotlin.code.style=official
           EOF
 
-          # 6. app/build.gradle
           cat << 'EOF' > app/build.gradle
           plugins {
               id 'com.android.application'
@@ -119,15 +113,11 @@ jobs:
               implementation 'androidx.core:core-ktx:1.12.0'
               implementation 'androidx.appcompat:appcompat:1.6.1'
               implementation 'com.google.android.material:material:1.11.0'
-              implementation platform('com.firebase:firebase-bom:32.7.4')
+              implementation platform('com.google.firebase:firebase-bom:32.7.4')
               implementation 'com.google.firebase:firebase-firestore-ktx'
           }
           EOF
 
-          # 7. Fix Firebase BOM group ID
-          sed -i 's/com.firebase:firebase-bom/com.google.firebase:firebase-bom/g' app/build.gradle
-
-          # 8. device_admin_receiver.xml
           cat << 'EOF' > app/src/main/res/xml/device_admin_receiver.xml
           <?xml version="1.0" encoding="utf-8"?>
           <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
@@ -139,7 +129,6 @@ jobs:
           </device-admin>
           EOF
 
-          # 9. AndroidManifest.xml
           cat << 'EOF' > app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -197,7 +186,6 @@ jobs:
           </manifest>
           EOF
 
-          # 10. AdminReceiver.kt
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/AdminReceiver.kt
           package com.example.parentalcontrol
 
@@ -213,7 +201,6 @@ jobs:
           }
           EOF
 
-          # 11. BootReceiver.kt
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/BootReceiver.kt
           package com.example.parentalcontrol
 
@@ -239,7 +226,6 @@ jobs:
           }
           EOF
 
-          # 12. MdmHelper.kt
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/MdmHelper.kt
           package com.example.parentalcontrol
 
@@ -320,7 +306,6 @@ jobs:
           }
           EOF
 
-          # 13. ChildCommandService.kt
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/ChildCommandService.kt
           package com.example.parentalcontrol
 
@@ -404,7 +389,7 @@ jobs:
                       try {
                           val pm = packageManager
                           val allApps = pm.getInstalledApplications(PackageManager.MATCH_UNINSTALLED_PACKAGES)
-                          val list = mutableListOf>()
+                          val list = ArrayList<Any>()
 
                           for (app in allApps) {
                               if (app.packageName == packageName) continue
@@ -419,7 +404,7 @@ jobs:
                                       app.packageName
                                   }
                                   list.add(
-                                      mapOf(
+                                      hashMapOf(
                                           "name" to label,
                                           "pkg" to app.packageName,
                                           "hidden" to isHidden
@@ -427,9 +412,12 @@ jobs:
                                   )
                               }
                           }
-                          list.sortBy { (it["name"] as String).lowercase() }
+                          list.sortBy { item ->
+                              val m = item as Map<*, *>
+                              (m["name"] as? String ?: "").lowercase()
+                          }
 
-                          val data = mapOf(
+                          val data = hashMapOf(
                               "isDeviceOwner" to MdmHelper.isDeviceOwner(this),
                               "lastSeen" to System.currentTimeMillis(),
                               "apps" to list
@@ -448,7 +436,6 @@ jobs:
           }
           EOF
 
-          # 14. MainActivity.kt
           cat << 'EOF' > app/src/main/java/com/example/parentalcontrol/MainActivity.kt
           package com.example.parentalcontrol
 
@@ -565,7 +552,6 @@ jobs:
                   setContentView(root)
               }
 
-              @Suppress("UNCHECKED_CAST")
               private fun showParentUI(code: String) {
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -624,11 +610,12 @@ jobs:
                               return@addSnapshotListener
                           }
                           val isOwner = snap.getBoolean("isDeviceOwner") ?: false
-                          val apps = snap.get("apps") as? List> ?: emptyList()
-                          statusTv.text = "Code: $code | Owner: ${if (isOwner) "✅ ON" else "❌ OFF"} | ऐप्स: ${apps.size}"
+                          val rawApps = snap.get("apps") as? List<*> ?: emptyList<Any>()
+                          statusTv.text = "Code: $code | Owner: ${if (isOwner) "✅ ON" else "❌ OFF"} | ऐप्स: ${rawApps.size}"
 
                           listContainer.removeAllViews()
-                          for (app in apps) {
+                          for (item in rawApps) {
+                              val app = item as? Map<*, *> ?: continue
                               val name = app["name"] as? String ?: "Unknown"
                               val pkg = app["pkg"] as? String ?: ""
                               val hidden = app["hidden"] as? Boolean ?: false
@@ -685,7 +672,7 @@ jobs:
               }
 
               private fun sendCmd(code: String, type: String, pkg: String) {
-                  val cmd = mapOf(
+                  val cmd = hashMapOf(
                       "type" to type,
                       "pkg" to pkg,
                       "status" to "pending",
@@ -705,7 +692,7 @@ jobs:
           EOF
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon
 
       - name: Upload APK to Release
         uses: softprops/action-gh-release@v2
