@@ -914,9 +914,10 @@ jobs:
       - name: Build Debug APK
         run: |
           if [ -x "./gradlew" ]; then
+            sed -i 's/gradle-[0-9.]*-bin\.zip/gradle-8.9-bin.zip/g' gradle/wrapper/gradle-wrapper.properties 2>/dev/null || true
             ./gradlew assembleDebug --no-daemon
           else
-            gradle wrapper --gradle-version 8.7 && ./gradlew assembleDebug --no-daemon
+            gradle wrapper --gradle-version 8.9 --distribution-type bin && ./gradlew assembleDebug --no-daemon
           fi
 
       - name: Upload APK Artifact
